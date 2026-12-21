@@ -1,0 +1,22 @@
+# Build & runtime outputs
+*.exe
+*.dll
+*.sys
+*.pyd
+*.pt
+*.pth
+dist/
+target/
+app/
+logs/
+ca/
+*.key
+*.key.der
+*.crt
+*.cer
+*.pem
+__pycache__/
+*.pyc
+.venv/
+.ChiShu/
+node_modules/

@@ -1,0 +1,161 @@
+DannyMaque (赤枢) Software & Model Weights License
+Copyright (c) 2026 Dannyzhang-machine (DannyMaque). All rights reserved.
+
+========================================================================
+PART 1: SOFTWARE & SOURCE CODE — PolyForm Noncommercial License 1.0.0
+========================================================================
+
+PolyForm Noncommercial License 1.0.0
+https://polyformproject.org/licenses/noncommercial/1.0.0
+
+Acceptance
+----------
+In order to get any license under these terms, you must agree to them as both
+strict obligations and conditions to all your licenses.
+
+Copyright License
+-----------------
+The licensor grants you a copyright license for the software to do everything
+you might do with the software that would otherwise infringe the licensor's
+copyright in it for any permitted purpose. However, you may only distribute
+the software according to "Distribution License" and make changes or new works
+based on the software according to "Changes and New Works License".
+
+Distribution License
+--------------------
+The licensor grants you an additional copyright license to distribute copies
+of the software. Your license to distribute covers distributing the software
+with changes and new works permitted under "Changes and New Works License".
+
+Notices
+-------
+You must ensure that anyone who gets a copy of any part of the software from
+you also gets a copy of these terms or the URL for them above, as well as
+copies of any plain-text lines beginning with "Required Notice:" that the
+licensor provided with the software.
+
+Required Notice: Copyright (c) 2026 Dannyzhang-machine (DannyMaque).
+Noncommercial use only. Commercial use, resale, paid SaaS, boosting, or paid
+coaching distribution is strictly prohibited without prior written license
+from the copyright holder.
+
+Changes and New Works License
+-----------------------------
+The licensor grants you an additional copyright license to make changes and
+new works based on the software for any permitted purpose.
+
+Patent License
+--------------
+The licensor grants you a patent license for the software that covers patent
+claims the licensor can license, or becomes able to license, that you would
+infringe by using the software.
+
+Noncommercial Purposes
+----------------------
+Any noncommercial purpose is a permitted purpose.
+
+Personal Uses
+-------------
+Personal use for research, experiment, and testing for the benefit of public
+knowledge, personal study, private entertainment, hobby projects, amateur
+pursuits, or religious observance, without any anticipated commercial
+application, is use for a permitted purpose.
+
+Noncommercial Organizations
+---------------------------
+Use by any charitable organization, educational institution, public research
+organization, public safety or health organization, environmental protection
+organization, or government institution is use for a permitted purpose
+regardless of the source of funding or obligations resulting from the funding.
+
+Fair Use
+--------
+You may have "fair use" rights for the software under the law. These terms do
+not limit them.
+
+No Other Rights
+---------------
+These terms do not allow you to sublicense or transfer any of your licenses to
+anyone else, or prevent the licensor from granting licenses to anyone else.
+These terms do not imply any other licenses. In particular, NO COMMERCIAL USE
+is permitted without a separate written commercial license from the licensor.
+Prohibited commercial uses include, without limitation:
+  1. Selling or renting the software, installer, or modified builds;
+  2. Offering paid services, subscriptions, SaaS/API hosting, paid game
+     boosting, or paid coaching/analysis built on this software or models;
+  3. Bundling the software or model weights inside commercial products or
+     monetized distribution packages;
+  4. Repackaging or redistributing under another brand/name without retaining
+     this license and attribution.
+
+Patent Defense
+--------------
+If you make any written claim that the software infringes or contributes to
+infringement of any patent, your patent license for the software granted
+under these terms ends immediately.
+
+Violations
+----------
+The first time you are notified in writing that you have violated any of these
+terms, or done anything with the software not covered by your licenses, your
+licenses can nonetheless continue if you come into full compliance with these
+terms, and take practical steps to correct past violations, within 32 days of
+receiving notice. Otherwise, all your licenses end immediately.
+
+No Liability
+------------
+AS FAR AS THE LAW ALLOWS, THE SOFTWARE COMES AS IS, WITHOUT ANY WARRANTY OR
+CONDITION, AND THE LICENSOR WILL NOT BE LIABLE TO YOU FOR ANY DAMAGES ARISING
+OUT OF THESE TERMS OR THE USE OR NATURE OF THE SOFTWARE, UNDER ANY KIND OF
+LEGAL CLAIM.
+
+========================================================================
+PART 2: MODEL WEIGHTS (*.pt / *.pth) — CC BY-NC-ND 4.0
+========================================================================
+
+All self-trained model checkpoints distributed with DannyMaque (including but
+not limited to `rl_it240_20261124.pt`, `saint3_it200_20261124.pt`,
+`vh_v2_20261016.pt`, and `grp_v1_20261013.pt`) are licensed under:
+
+Creative Commons Attribution-NonCommercial-NoDerivatives 4.0 International
+(CC BY-NC-ND 4.0)
+https://creativecommons.org/licenses/by-nc-nd/4.0/legalcode
+
+Summary of Model Weight Terms:
+  - Attribution (BY): You must give appropriate credit to Dannyzhang-machine
+    (DannyMaque) and indicate this license.
+  - NonCommercial (NC): You may NOT use the model weights (or outputs/API
+    services powered by them) for any commercial purpose.
+  - NoDerivatives (ND): You may NOT distribute modified, fine-tuned,
+    distilled, quantized, or re-packaged versions of the model weights
+    without explicit prior written permission from the author.
+
+========================================================================
+PART 3: THIRD-PARTY COMPONENTS & DISCLAIMER
+========================================================================
+
+1. Third-Party Licenses:
+   Certain bundled or referenced third-party components remain subject to
+   their respective original open-source licenses (see `software/THIRD_PARTY.md`
+   and `software/licenses/`):
+   - Akagi derived components: Apache License 2.0 (`Akagi-Apache-2.0.txt`,
+     `Akagi-NOTICE.txt`)
+   - WinDivert 2.2.2 (`WinDivert.dll`, `WinDivert64.sys`): LGPL-3.0 / GPL-2.0
+     (`WinDivert-LICENSE.txt`)
+   - Mortal / libriichi adapter (`mortal_*.py`, `libriichi.pyd`): AGPL-3.0
+     (`Mortal-AGPL-3.0.txt`)
+   Nothing in Parts 1 or 2 restricts rights granted to you directly by the
+   original authors of those third-party components under their respective
+   licenses.
+
+2. Usage & Compliance Disclaimer:
+   This software and the accompanying models are provided strictly for
+   personal learning, AI/game-theory research, and offline/experimental
+   evaluation. Users are solely responsible for complying with the Terms of
+   Service of any game platform and applicable local laws. The author bears
+   no responsibility for account penalties, data loss, or other consequences
+   arising from use of this software.
+
+3. Commercial Licensing Inquiries:
+   For commercial authorization, please contact the copyright holder via
+   https://github.com/Dannyzhang-machine/DannyMaque.
