@@ -114,8 +114,9 @@ PART 2: MODEL WEIGHTS (*.pt / *.pth) — CC BY-NC-ND 4.0
 ========================================================================
 
 All self-trained model checkpoints distributed with DannyMaque (including but
-not limited to `rl_it240_20261124.pt`, `saint3_it200_20261124.pt`,
-`vh_v2_20261016.pt`, and `grp_v1_20261013.pt`) are licensed under:
+not limited to `NiuDaoXiaoShi_v1.pt`, `NiuDaoXiaoShi_Saint3_v1.pt`,
+`NiuDaoXiaoShi_Situation_Vh.pt`, and `NiuDaoXiaoShi_Prior_GRP.pt`) are
+licensed under:
 
 Creative Commons Attribution-NonCommercial-NoDerivatives 4.0 International
 (CC BY-NC-ND 4.0)

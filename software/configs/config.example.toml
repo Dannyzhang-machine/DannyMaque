@@ -22,10 +22,10 @@ active_4p = "example"
 active_3p = ""
 auto_sync = false
 dir = "mjai_bot"
-decision_model_path = "Model/checkpoint/rl_it240_20261124.pt"
+decision_model_path = "Model/checkpoint/NiuDaoXiaoShi_v1.pt"
 inference_device = "cuda"
-value_model_path = "Model/checkpoint/vh_v2_20261016.pt"
-grp_model_path = "Model/checkpoint/grp_v1_20261013.pt"
+value_model_path = "Model/checkpoint/NiuDaoXiaoShi_Situation_Vh.pt"
+grp_model_path = "Model/checkpoint/NiuDaoXiaoShi_Prior_GRP.pt"
 model_precision = "fp32"
 
 [capture]

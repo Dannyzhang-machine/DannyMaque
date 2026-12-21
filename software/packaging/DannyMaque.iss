@@ -54,10 +54,11 @@ Source: "..\runtime\windivert\LICENSE"; DestDir: "{app}\runtime\windivert"; Flag
 ; Clean release config (preserved across upgrades if user customized it)
 Source: "config.release.toml"; DestDir: "{app}\configs"; DestName: "config.toml"; Flags: onlyifdoesntexist uninsneveruninstall
 
-; Bundled self-trained models (policy pi + self-view value V_h + GRP prior)
-Source: "..\Model\checkpoint\rl_it240_20261124.pt"; DestDir: "{app}\Model\checkpoint"; Flags: ignoreversion
-Source: "..\..\models\value\vh_v2_20261016.pt"; DestDir: "{app}\Model\checkpoint"; Flags: ignoreversion
-Source: "..\..\models\grp\grp_v1_20261013.pt"; DestDir: "{app}\Model\checkpoint"; Flags: ignoreversion
+; Bundled self-trained models (NiuDaoXiaoShi series: policy + Saint3 + V_h + GRP)
+Source: "..\Model\checkpoint\NiuDaoXiaoShi_v1.pt"; DestDir: "{app}\Model\checkpoint"; Flags: ignoreversion
+Source: "..\Model\checkpoint\NiuDaoXiaoShi_Saint3_v1.pt"; DestDir: "{app}\Model\checkpoint"; Flags: ignoreversion
+Source: "..\Model\checkpoint\NiuDaoXiaoShi_Situation_Vh.pt"; DestDir: "{app}\Model\checkpoint"; Flags: ignoreversion
+Source: "..\Model\checkpoint\NiuDaoXiaoShi_Prior_GRP.pt"; DestDir: "{app}\Model\checkpoint"; Flags: ignoreversion
 
 ; Bot runtime + standalone inference_lib (no private training repo required)
 Source: "..\mjai_bot\example\bot.py"; DestDir: "{app}\mjai_bot\example"; Flags: ignoreversion

@@ -22,7 +22,7 @@
 
 ## 4. 自训模型权重（CC BY-NC-ND 4.0）
 
-- 发布包内置及 Release 附带的 `rl_it240_20261124.pt`、`saint3_it200_20261124.pt`、`vh_v2_20261016.pt`、`grp_v1_20261013.pt` 为本项目自行训练的权重文件，受根目录 [LICENSE](../LICENSE) 第二部分（CC BY-NC-ND 4.0）保护，严禁商业使用及未经授权的衍生再分发。
+- 发布包内置及 Release 附带的「牛刀小试」系列权重 `NiuDaoXiaoShi_v1.pt`、`NiuDaoXiaoShi_Saint3_v1.pt`、`NiuDaoXiaoShi_Situation_Vh.pt`、`NiuDaoXiaoShi_Prior_GRP.pt` 为本项目自行训练的权重文件，受根目录 [LICENSE](../LICENSE) 第二部分（CC BY-NC-ND 4.0）保护，严禁商业使用及未经授权的衍生再分发。
 - 安装包及公开仓库**不包含**任何第三方未核实来源的外部权重文件。
 
 ## 5. 界面素材说明

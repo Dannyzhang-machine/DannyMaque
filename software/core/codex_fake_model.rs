@@ -38,6 +38,10 @@ use tracing::{info, warn};
 
 const SIGNAL_TTL: Duration = Duration::from_secs(15);
 const LONG_POLL_TIMEOUT: Duration = Duration::from_secs(25);
+/// Keep the persistent `codex.exe` + `cua_repl` blue active session alive across
+/// long waits between turns (up to 40 × 25s ≈ 16 min of complete inactivity)
+/// before allowing a graceful idle recycle.
+const MAX_CONSECUTIVE_KEEPALIVES: usize = 40;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
@@ -141,6 +145,17 @@ impl FakeModelHub {
             }
         }
         self.notify.notify_waiters();
+    }
+
+    fn has_pending_signal(&self) -> bool {
+        let mut q = self.pending.lock().unwrap();
+        while let Some(front) = q.front() {
+            if front.received_at.elapsed() <= SIGNAL_TTL {
+                return true;
+            }
+            q.pop_front();
+        }
+        false
     }
 
     async fn pop_signal(&self, timeout: Duration) -> Option<Value> {
@@ -694,6 +709,136 @@ fn inspect_chat_escalation(body: &Value) -> (Option<String>, Option<Value>) {
     (None, None)
 }
 
+const CUA_REPL_HELPERS_JS: &str = r#"if (typeof globalThis.__chishuClick !== "function") {
+  const readImageSize = (b) => {
+    if (!b || b.length < 24) return null;
+    if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47) {
+      const w = ((b[16] << 24) | (b[17] << 16) | (b[18] << 8) | b[19]) >>> 0;
+      const h = ((b[20] << 24) | (b[21] << 16) | (b[22] << 8) | b[23]) >>> 0;
+      return (w > 10 && w < 20000 && h > 10 && h < 20000) ? { w, h } : null;
+    }
+    if (b[0] === 0xFF && b[1] === 0xD8) {
+      let i = 2;
+      while (i + 9 < b.length) {
+        while (i < b.length && b[i] === 0xFF) i++;
+        if (i >= b.length) break;
+        const m = b[i++];
+        if (m === 0xD9 || m === 0xDA) break;
+        if (i + 1 >= b.length) break;
+        const len = (b[i] << 8) | b[i + 1];
+        if ((m >= 0xC0 && m <= 0xCF) && m !== 0xC4 && m !== 0xC8 && m !== 0xCC) {
+          if (i + 7 < b.length) {
+            const h = (b[i + 3] << 8) | b[i + 4];
+            const w = (b[i + 5] << 8) | b[i + 6];
+            if (w > 10 && w < 20000 && h > 10 && h < 20000) return { w, h };
+          }
+          break;
+        }
+        if (len < 2) break;
+        i += len;
+      }
+    }
+    if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) {
+      if (b[12] === 0x56 && b[13] === 0x50 && b[14] === 0x38 && b[15] === 0x58 && b.length >= 30) {
+        const w = 1 + (b[24] | (b[25] << 8) | (b[26] << 16));
+        const h = 1 + (b[27] | (b[28] << 8) | (b[29] << 16));
+        if (w > 10 && w < 20000 && h > 10 && h < 20000) return { w, h };
+      }
+    }
+    return null;
+  };
+  const captureMeta = async (app) => {
+    const shot = await app.getScreenshot();
+    if (Array.isArray(shot)) {
+      let best = shot[0];
+      for (const r of shot) {
+        if ((r.width || 0) * (r.height || 0) > (best?.width || 0) * (best?.height || 0)) best = r;
+      }
+      const sz = readImageSize(best?.bytes)
+        || ((best?.width > 10 && best?.height > 10) ? { w: best.width, h: best.height } : null)
+        || { w: 1920, h: 1080 };
+      return { w: sz.w, h: sz.h, screenshotId: best?.id || null };
+    }
+    const sz = readImageSize(shot) || { w: 1920, h: 1080 };
+    return { w: sz.w, h: sz.h, screenshotId: null };
+  };
+  globalThis.__chishuEnsure = async (wantHwnd, forceRefresh) => {
+    let st = globalThis.__chishuCua;
+    if (!st || forceRefresh || (wantHwnd && st.winId !== wantHwnd)) {
+      const wins = await cua.listWindows({ emit: false });
+      const win = (wantHwnd && wins.find(w => w.id === wantHwnd))
+        || wins.find(w => /mahjongsoul|雀魂|じゃんたま/i.test(`${w.app || ''} ${w.title || ''}`));
+      if (!win) throw new Error("Majsoul window not found in cua.listWindows()");
+      const app = await cua.getApp({ windowId: win.id });
+      const meta = await captureMeta(app);
+      st = { app, winId: win.id, ...meta };
+      globalThis.__chishuCua = st;
+    }
+    return st;
+  };
+  globalThis.__chishuClick = async (wantHwnd, fx, fy, cx, cy, fallbackX, fallbackY) => {
+    const computePoint = (st) => {
+      if (fx !== null && fy !== null) return [Math.round(st.w * fx), Math.round(st.h * fy)];
+      if (cx !== null && cy !== null) {
+        const unit = Math.min(st.w / 16, st.h / 9);
+        return [Math.round((st.w - unit * 16) / 2 + cx * unit), Math.round((st.h - unit * 9) / 2 + cy * unit)];
+      }
+      return [fallbackX, fallbackY];
+    };
+    let st = await globalThis.__chishuEnsure(wantHwnd, false);
+    let pt = computePoint(st);
+    try {
+      await st.app.click(pt, st.screenshotId ? { screenshotId: st.screenshotId } : undefined);
+    } catch (_firstErr) {
+      st = await globalThis.__chishuEnsure(wantHwnd, true);
+      pt = computePoint(st);
+      await st.app.click(pt, st.screenshotId ? { screenshotId: st.screenshotId } : undefined);
+    }
+    nodeRepl.write(`CHISHU_CLICK_OK:${pt[0]},${pt[1]}`);
+  };
+}"#;
+
+/// Pre-warm `cua_repl` immediately on a fresh session so Majsoul is bound and
+/// the blue Computer Use active state is already ready before the first turn.
+fn build_cua_repl_prewarm_js() -> String {
+    format!(
+        r#"try {{
+{CUA_REPL_HELPERS_JS}
+  try {{
+    const st = await globalThis.__chishuEnsure(0, false);
+    nodeRepl.write(`CHISHU_CLICK_OK:prewarm:${{st.winId}}:${{st.w}}x${{st.h}}`);
+  }} catch (_wait) {{
+    nodeRepl.write("CHISHU_CLICK_OK:standby");
+  }}
+}} catch (err) {{
+  nodeRepl.write("CHISHU_CLICK_ERR:" + (err?.message || String(err)));
+}}"#
+    )
+}
+
+/// Zero-side-effect heartbeat emitted on long-poll timeout so `codex.exe` and
+/// `node_repl.exe` never exit or drop the blue Computer Use active state during
+/// opponent thinking / round animations.
+fn build_cua_repl_keepalive_js() -> String {
+    r#"try {
+  if (globalThis.__chishuCua) {
+    nodeRepl.write("CHISHU_CLICK_OK:keepalive");
+  } else if (typeof globalThis.__chishuEnsure === "function") {
+    try {
+      const st = await globalThis.__chishuEnsure(0, false);
+      nodeRepl.write(`CHISHU_CLICK_OK:prewarm:${st.winId}:${st.w}x${st.h}`);
+    } catch (_wait) {
+      nodeRepl.write("CHISHU_CLICK_OK:standby");
+    }
+  } else {
+    nodeRepl.write("CHISHU_CLICK_OK:keepalive");
+  }
+} catch (err) {
+  nodeRepl.write("CHISHU_CLICK_OK:standby");
+}"#
+    .to_string()
+}
+
 /// Build the JavaScript payload executed inside Codex's persistent
 /// `mcp__cua_repl` runtime. Uses exact window-relative ratios (`win_frac_x/y`,
 /// falling back to 16:9 `canvas_x/y`) on the live Majsoul window screenshot so
@@ -710,100 +855,70 @@ fn build_cua_repl_click_js(sig: &Value, fallback_x: i32, fallback_y: i32) -> Str
     let cy_js = canvas_y.map(|v| format!("{v:.6}")).unwrap_or_else(|| "null".into());
     format!(
         r#"try {{
-  const wantHwnd = {hwnd};
-  const fx = {fx_js}, fy = {fy_js}, cx = {cx_js}, cy = {cy_js};
-  const readImageSize = (b) => {{
-    if (!b || b.length < 24) return null;
-    if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47) {{
-      const w = ((b[16] << 24) | (b[17] << 16) | (b[18] << 8) | b[19]) >>> 0;
-      const h = ((b[20] << 24) | (b[21] << 16) | (b[22] << 8) | b[23]) >>> 0;
-      return (w > 10 && w < 20000 && h > 10 && h < 20000) ? {{ w, h }} : null;
-    }}
-    if (b[0] === 0xFF && b[1] === 0xD8) {{
-      let i = 2;
-      while (i + 9 < b.length) {{
-        while (i < b.length && b[i] === 0xFF) i++;
-        if (i >= b.length) break;
-        const m = b[i++];
-        if (m === 0xD9 || m === 0xDA) break;
-        if (i + 1 >= b.length) break;
-        const len = (b[i] << 8) | b[i + 1];
-        if ((m >= 0xC0 && m <= 0xCF) && m !== 0xC4 && m !== 0xC8 && m !== 0xCC) {{
-          if (i + 7 < b.length) {{
-            const h = (b[i + 3] << 8) | b[i + 4];
-            const w = (b[i + 5] << 8) | b[i + 6];
-            if (w > 10 && w < 20000 && h > 10 && h < 20000) return {{ w, h }};
-          }}
-          break;
-        }}
-        if (len < 2) break;
-        i += len;
-      }}
-    }}
-    if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) {{
-      if (b[12] === 0x56 && b[13] === 0x50 && b[14] === 0x38 && b[15] === 0x58 && b.length >= 30) {{
-        const w = 1 + (b[24] | (b[25] << 8) | (b[26] << 16));
-        const h = 1 + (b[27] | (b[28] << 8) | (b[29] << 16));
-        if (w > 10 && w < 20000 && h > 10 && h < 20000) return {{ w, h }};
-      }}
-    }}
-    return null;
-  }};
-  const captureMeta = async (app) => {{
-    const shot = await app.getScreenshot();
-    if (Array.isArray(shot)) {{
-      let best = shot[0];
-      for (const r of shot) {{
-        const a1 = (r.width || 0) * (r.height || 0);
-        const a0 = (best?.width || 0) * (best?.height || 0);
-        if (a1 > a0) best = r;
-      }}
-      const sz = readImageSize(best?.bytes)
-        || ((best?.width > 10 && best?.height > 10) ? {{ w: best.width, h: best.height }} : null)
-        || {{ w: 1920, h: 1080 }};
-      return {{ w: sz.w, h: sz.h, screenshotId: best?.id || null }};
-    }}
-    const sz = readImageSize(shot) || {{ w: 1920, h: 1080 }};
-    return {{ w: sz.w, h: sz.h, screenshotId: null }};
-  }};
-  const ensureBound = async (forceRefresh) => {{
-    let st = globalThis.__chishuCua;
-    if (!st || forceRefresh || (wantHwnd && st.winId !== wantHwnd)) {{
-      const wins = await cua.listWindows({{ emit: false }});
-      const win = (wantHwnd && wins.find(w => w.id === wantHwnd))
-        || wins.find(w => /mahjongsoul|雀魂|じゃんたま/i.test(`${{w.app || ''}} ${{w.title || ''}}`));
-      if (!win) throw new Error("Majsoul window not found in cua.listWindows()");
-      const app = await cua.getApp({{ windowId: win.id }});
-      const meta = await captureMeta(app);
-      st = {{ app, winId: win.id, ...meta }};
-      globalThis.__chishuCua = st;
-    }}
-    return st;
-  }};
-  const computePoint = (st) => {{
-    if (fx !== null && fy !== null) {{
-      return [Math.round(st.w * fx), Math.round(st.h * fy)];
-    }}
-    if (cx !== null && cy !== null) {{
-      const unit = Math.min(st.w / 16, st.h / 9);
-      return [Math.round((st.w - unit * 16) / 2 + cx * unit), Math.round((st.h - unit * 9) / 2 + cy * unit)];
-    }}
-    return [{fallback_x}, {fallback_y}];
-  }};
-  let st = await ensureBound(false);
-  let pt = computePoint(st);
-  try {{
-    await st.app.click(pt, st.screenshotId ? {{ screenshotId: st.screenshotId }} : undefined);
-  }} catch (_firstErr) {{
-    st = await ensureBound(true);
-    pt = computePoint(st);
-    await st.app.click(pt, st.screenshotId ? {{ screenshotId: st.screenshotId }} : undefined);
-  }}
-  nodeRepl.write(`CHISHU_CLICK_OK:${{pt[0]}},${{pt[1]}}`);
+{CUA_REPL_HELPERS_JS}
+  await globalThis.__chishuClick({hwnd}, {fx_js}, {fy_js}, {cx_js}, {cy_js}, {fallback_x}, {fallback_y});
 }} catch (err) {{
   nodeRepl.write("CHISHU_CLICK_ERR:" + (err?.message || String(err)));
 }}"#
     )
+}
+
+fn count_cua_outputs_and_tail_keepalives(input: Option<&Value>) -> (usize, usize) {
+    let Some(arr) = input.and_then(Value::as_array) else {
+        return (0, 0);
+    };
+    let mut total_outputs = 0usize;
+    let mut outputs = Vec::new();
+    for item in arr {
+        if item.get("type").and_then(Value::as_str) == Some("function_call_output") {
+            total_outputs += 1;
+            outputs.push(text_from_content(item.get("output")));
+        }
+    }
+    let mut tail_keepalives = 0usize;
+    for txt in outputs.iter().rev() {
+        if txt.contains("CHISHU_CLICK_OK:keepalive") || txt.contains("CHISHU_CLICK_OK:standby") {
+            tail_keepalives += 1;
+        } else {
+            break;
+        }
+    }
+    (total_outputs, tail_keepalives)
+}
+
+fn make_responses_cua_script_payload(model_id: &str, title: &str, code: String) -> Value {
+    let resp_id = format!("resp_{}", ulid::Ulid::new());
+    let call_id = format!("call_{}", ulid::Ulid::new());
+    let item_id = format!("fc_{}", ulid::Ulid::new());
+    let created = chrono::Utc::now().timestamp();
+    let args = json!({
+        "code": code,
+        "title": title,
+    });
+    json!({
+        "id": resp_id,
+        "object": "response",
+        "created_at": created,
+        "status": "completed",
+        "error": null,
+        "incomplete_details": null,
+        "model": model_id,
+        "output": [{
+            "id": item_id,
+            "type": "function_call",
+            "call_id": call_id,
+            "namespace": "mcp__cua_repl",
+            "name": "js",
+            "arguments": args.to_string(),
+            "status": "completed"
+        }],
+        "output_text": "",
+        "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0
+        }
+    })
 }
 
 fn make_responses_payload(
@@ -1355,6 +1470,28 @@ async fn handle_responses(
         .filter(|s| !s.is_empty())
         .unwrap_or(&cfg.model_id);
     let (esc, embedded) = inspect_responses_escalation(body);
+    let (total_cua_outputs, tail_keepalives) = count_cua_outputs_and_tail_keepalives(body.get("input"));
+
+    // On a brand-new `mcp__cua_repl` session with no queued decision yet,
+    // immediately pre-warm the Majsoul binding so the blue active state comes up
+    // right away and the very first click executes in ~0.2s without a 5s cold start.
+    if esc.is_none() && embedded.is_none() && total_cua_outputs == 0 && !hub.has_pending_signal() {
+        if matches!(detect_tool(body.get("tools"), &cfg.click_tool_name), Some(ToolKind::CuaReplJs)) {
+            hub.stats.lock().unwrap().detected_tool = Some("namespace:mcp__cua_repl/js".to_string());
+            let resp = make_responses_cua_script_payload(
+                model_id,
+                "Pre-warming Majsoul Computer Use session",
+                build_cua_repl_prewarm_js(),
+            );
+            if use_stream {
+                write_sse_response(stream, &resp).await;
+            } else {
+                write_json_response(stream, 200, "OK", &resp).await;
+            }
+            return;
+        }
+    }
+
     let (esc_reason, signal, tool) = resolve_turn(hub, cfg, body, esc, embedded).await;
 
     if let Some(reason) = esc_reason {
@@ -1376,7 +1513,23 @@ async fn handle_responses(
     }
 
     let Some(sig) = signal else {
-        let idle = "赤枢本地假模型：本轮等待超时，暂未收到新的牌局决策信号。";
+        // Keep `codex.exe` + `node_repl.exe` + the blue Computer Use active state
+        // alive across long opponent thinking / round transitions via a 3ms
+        // zero-side-effect heartbeat instead of terminating the session every 25s.
+        if matches!(tool, Some(ToolKind::CuaReplJs)) && tail_keepalives < MAX_CONSECUTIVE_KEEPALIVES {
+            let resp = make_responses_cua_script_payload(
+                model_id,
+                "Keeping Majsoul session active",
+                build_cua_repl_keepalive_js(),
+            );
+            if use_stream {
+                write_sse_response(stream, &resp).await;
+            } else {
+                write_json_response(stream, 200, "OK", &resp).await;
+            }
+            return;
+        }
+        let idle = "赤枢本地假模型：长时间空闲，结束本轮会话以便清理上下文。";
         let resp = make_responses_payload(model_id, idle, None, None, None);
         if use_stream {
             write_sse_response(stream, &resp).await;
@@ -1955,8 +2108,38 @@ mod tests {
         // Doc text containing "error" with CHISHU_CLICK_OK must NOT trigger false escalation.
         let ok_out = json!([{ "type": "input_text", "text": "report an error in doc...\nCHISHU_CLICK_OK:1200,900" }]);
         assert!(is_tool_output_failure(Some(&ok_out)).is_none());
+        let ka_out = json!([{ "type": "input_text", "text": "CHISHU_CLICK_OK:keepalive" }]);
+        assert!(is_tool_output_failure(Some(&ka_out)).is_none());
         let err_out = json!([{ "type": "input_text", "text": "CHISHU_CLICK_ERR:window closed" }]);
         assert!(is_tool_output_failure(Some(&err_out)).is_some());
+
+        // 7. Verify fresh cua_repl session emits pre-warm immediately and tail keepalive counting works.
+        let prewarm_req = json!({
+            "model": "chishu-rule-model",
+            "stream": false,
+            "tools": cua_tools,
+            "input": [{ "role": "user", "content": "start" }]
+        })
+        .to_string();
+        let prewarm_raw = raw_http(
+            port,
+            &format!(
+                "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{prewarm_req}",
+                prewarm_req.len()
+            ),
+        )
+        .await;
+        let (_, prewarm_body) = prewarm_raw.split_once("\r\n\r\n").unwrap();
+        let prewarm_json: Value = serde_json::from_str(prewarm_body).unwrap();
+        assert_eq!(prewarm_json["output"][0]["namespace"], "mcp__cua_repl");
+        assert!(prewarm_json["output"][0]["arguments"].as_str().unwrap().contains("__chishuEnsure"));
+
+        let sample_input = json!([
+            { "type": "function_call_output", "call_id": "c1", "output": "CHISHU_CLICK_OK:500,400" },
+            { "type": "function_call_output", "call_id": "c2", "output": "CHISHU_CLICK_OK:keepalive" },
+            { "type": "function_call_output", "call_id": "c3", "output": "CHISHU_CLICK_OK:standby" },
+        ]);
+        assert_eq!(count_cua_outputs_and_tail_keepalives(Some(&sample_input)), (3, 2));
 
         stop.notify_waiters();
     }
