@@ -1,6 +1,6 @@
 # 赤枢 · DannyMaque 使用说明与设计思路
 
-本文面向 **Windows 桌面端安装包版本（`DannyMaque-Setup-v1.0.0.exe`）**，包含两大部分：
+本文面向 **Windows 桌面端安装包版本（`DannyMaque-Setup-v1.0.1.exe`）**，包含两大部分：
 1. **系统设计思路与核心机制**（为什么这样设计、各模块解决什么问题）；
 2. **完整安装与配置指南**（重点标出**必须由用户亲自手动完成的步骤**，因为涉及系统证书、管理员驱动权限、Python/CUDA 环境以及第三方应用的系统级操控授权，软件不会也无法越权代办）。
 
@@ -37,7 +37,7 @@
 - 同时兼容 **TLS（自动解析 ClientHello SNI，兼容 FakeIP `198.18.x.x`）** 与 **明文 WebSocket（自动改写 HTTP Upgrade 头部）**，确保大厅心跳和对局服连接都能稳定接管。
 
 ### 2. 纯网络事件 + 16:9 几何定位（无 OCR、不读内存）
-- 雀魂牌桌内部按固定 16:9 画布等比居中缩放。赤枢从协议流还原当前排序后的手牌与操作按钮优先级，再通过 Win32 `GetClientRect` / `ClientToScreen` / `GetWindowRect` 计算屏幕物理像素坐标与**窗口相对比例 `win_frac_x/y`**。
+- 雀魂牌桌内部按固定 16:9 画布等比居中缩放。赤枢从协议流还原当前排序后的手牌、操作按钮优先级以及服务端 `operation_list` 的多选项吃/碰/杠候选组合（含红 5 / 黑 5 区分与多面子吃法，点完主按钮后自动二段点击对应候选卡片），再通过 Win32 `GetClientRect` / `ClientToScreen` / `GetWindowRect` 计算屏幕物理像素坐标与**窗口相对比例 `win_frac_x/y`**。
 - 使用 `win_frac_x/y` 配合截图尺寸（自动解析 JPEG/PNG/WebP 宽高），无论 1080p、2K 还是 **4K 200% DPI 缩放**，落点都能自动对齐。
 
 ### 3. 基于实采数据的拟人延迟与坐标离散（`core/auto_discard.rs`、`core/human_telemetry.rs`）
@@ -86,7 +86,7 @@
 
 ### 步骤 1：运行 Windows 安装包
 
-1. 从 [Releases (`v1.0.0`)](https://github.com/Dannyzhang-machine/DannyMaque/releases/tag/v1.0.0) 下载 **`DannyMaque-Setup-v1.0.0.exe`**。
+1. 从 [Releases (`v1.0.1`)](https://github.com/Dannyzhang-machine/DannyMaque/releases/latest) 下载 **`DannyMaque-Setup-v1.0.1.exe`**。
 2. 双击运行安装向导，阅读并同意非商业许可协议，选择安装目录（默认 `%LOCALAPPDATA%\DannyMaque`，无需管理员即可安装且目录可写）。
 3. 勾选创建桌面快捷方式（Steam 版雀魂推荐勾选「管理员模式」快捷方式）。
 

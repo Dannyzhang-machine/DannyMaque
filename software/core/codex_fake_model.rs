@@ -108,11 +108,19 @@ impl FakeModelHub {
             if let Some(nc) = payload.get("next_click").and_then(Value::as_object) {
                 if let (Some(nx), Some(ny)) = (nc.get("x"), nc.get("y")) {
                     let tile = nc.get("tile").and_then(Value::as_str).unwrap_or("");
+                    let target = nc.get("target").and_then(Value::as_str).unwrap_or("tile");
+                    let action = nc.get("action").and_then(Value::as_str).unwrap_or("discard");
+                    let label = nc
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| format!("立直宣言切出 {tile}"));
                     let round = payload
                         .get("game")
                         .and_then(|g| g.get("round"))
                         .and_then(Value::as_str)
-                        .unwrap_or("立直后");
+                        .unwrap_or("二段操作");
                     let follow = json!({
                         "x": nx,
                         "y": ny,
@@ -123,11 +131,11 @@ impl FakeModelHub {
                         "hwnd": payload.get("hwnd"),
                         "norm_x": nc.get("norm_x"),
                         "norm_y": nc.get("norm_y"),
-                        "target": "tile",
-                        "action": "discard",
+                        "target": target,
+                        "action": action,
                         "tile": tile,
                         "probability": payload.get("probability").cloned().unwrap_or(json!(1.0)),
-                        "summary": format!("{round}：立直宣言切出 {tile}，点击 ({nx}, {ny})"),
+                        "summary": format!("{round}：{label}，点击 ({nx}, {ny})"),
                         "game": payload.get("game").cloned().unwrap_or(Value::Null),
                         "ts_ms": chrono::Utc::now().timestamp_millis(),
                     });

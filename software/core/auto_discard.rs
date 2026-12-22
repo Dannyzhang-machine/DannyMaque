@@ -7,7 +7,14 @@
 //! sends a structured JSON payload via local `POST http://127.0.0.1:<port>/decision`
 //! to ChiShu's built-in Codex fake-model gateway (or an external listener).
 
-use crate::{bot::BotResponse, game_state::GameStateSnapshot, ipc::AppState, schema::MjaiEvent};
+use crate::{
+    bot::BotResponse,
+    bridge::majsoul::tile::{compare_pai, ms_to_mjai},
+    capture::diagnostics::MajsoulOpWindow,
+    game_state::GameStateSnapshot,
+    ipc::AppState,
+    schema::MjaiEvent,
+};
 use rand::Rng;
 use serde::Serialize;
 use serde_json::Value;
@@ -32,6 +39,7 @@ pub(crate) enum ClickClass {
     Tsumogiri,
     Tedashi,
     Button,
+    Candidate,
 }
 
 impl ClickClass {
@@ -40,6 +48,7 @@ impl ClickClass {
             ClickClass::Tsumogiri => "tsumogiri",
             ClickClass::Tedashi => "tedashi",
             ClickClass::Button => "button",
+            ClickClass::Candidate => "candidate",
         }
     }
 }
@@ -61,6 +70,8 @@ pub(crate) fn sample_human_delay_ms(class: ClickClass, rng: &mut impl Rng) -> u6
         ClickClass::Tedashi => (500.0_f64, 6.9212_f64, 0.8893_f64, 560.0_f64, 4800.0_f64),
         // Fitted on n=14 call/riichi/win button actions (slowest 1 dropped), median ~1956ms.
         ClickClass::Button => (800.0_f64, 7.0531_f64, 0.9151_f64, 850.0_f64, 4200.0_f64),
+        // Secondary candidate popup selection after pressing chi/pon/kan.
+        ClickClass::Candidate => (350.0_f64, 6.05_f64, 0.45_f64, 420.0_f64, 1400.0_f64),
     };
     let z = sample_standard_normal(rng);
     let target_ms = (t0 + (mu + sigma * z).exp()).clamp(min_target, max_target);
@@ -68,11 +79,17 @@ pub(crate) fn sample_human_delay_ms(class: ClickClass, rng: &mut impl Rng) -> u6
     wait_ms.max(250)
 }
 
-/// Sample inter-click delay (ms) between pressing the riichi button and
-/// clicking the declaration discard tile.
+/// Sample inter-click delay (ms) between pressing a button (riichi / chi / pon / kan)
+/// and clicking the follow-up tile or candidate combination popup.
 pub(crate) fn sample_riichi_follow_delay_ms(rng: &mut impl Rng) -> u64 {
     let z = sample_standard_normal(rng);
     let ms = (350.0_f64 + (6.15_f64 + 0.45_f64 * z).exp()).clamp(450.0_f64, 1400.0_f64);
+    ms.round() as u64
+}
+
+pub(crate) fn sample_candidate_follow_delay_ms(rng: &mut impl Rng) -> u64 {
+    let z = sample_standard_normal(rng);
+    let ms = (320.0_f64 + (5.70_f64 + 0.40_f64 * z).exp()).clamp(420.0_f64, 1200.0_f64);
     ms.round() as u64
 }
 
@@ -95,6 +112,11 @@ pub(crate) fn sample_human_canvas_offset(class: ClickClass, rng: &mut impl Rng) 
         ClickClass::Button => (
             0.1174_f64, 0.2838_f64, -0.50_f64, 0.55_f64,
             -0.1402_f64, 0.1457_f64, -0.32_f64, 0.20_f64,
+        ),
+        // Tight safe scatter inside a secondary chi/pon/kan candidate card (card ~1.4 x 1.05).
+        ClickClass::Candidate => (
+            0.0_f64, 0.13_f64, -0.30_f64, 0.30_f64,
+            0.0_f64, 0.09_f64, -0.20_f64, 0.20_f64,
         ),
     };
     let dx = (mx + sx * sample_standard_normal(rng)).clamp(min_x, max_x);
@@ -174,6 +196,7 @@ impl Control {
         let tile = signal.get("tile").and_then(Value::as_str).map(String::from);
         let target = match signal.get("target").and_then(Value::as_str) {
             Some("button") => "button",
+            Some("candidate") => "candidate",
             _ => "tile",
         };
         let x = signal.get("x").and_then(Value::as_i64).unwrap_or(0) as i32;
@@ -281,6 +304,72 @@ pub(crate) const BUTTONS: [(f64, f64); 6] = [
     (6.4, 5.9),
 ];
 
+// Majsoul secondary call-candidate popup geometry on the 16:9 canvas (Akagi / majsoul-helper).
+// Cards are centered around index 5 (7.83125, 6.3) with half-step spacing 0.83375
+// (card pitch 1.6675). Formula for `len` candidates at 0-based `idx`: slot = 6 + 2*idx - len.
+pub(crate) const CANDIDATES: [(f64, f64); 11] = [
+    (3.6625, 6.3),
+    (4.49625, 6.3),
+    (5.33, 6.3),
+    (6.16375, 6.3),
+    (6.9975, 6.3),
+    (7.83125, 6.3),
+    (8.665, 6.3),
+    (9.49875, 6.3),
+    (10.3325, 6.3),
+    (11.16625, 6.3),
+    (12.0, 6.3),
+];
+
+// Majsoul secondary kan-candidate popup (4 tiles wide per card, centered at index 3 = 7.825, 6.3).
+// Formula for `len` candidates at 0-based `idx`: slot = 4 + 2*idx - len.
+pub(crate) const CANDIDATES_KAN: [(f64, f64); 7] = [
+    (4.325, 6.3),
+    (5.4915, 6.3),
+    (6.6583, 6.3),
+    (7.825, 6.3),
+    (8.9917, 6.3),
+    (10.1583, 6.3),
+    (11.325, 6.3),
+];
+
+pub(crate) fn candidate_position(len: usize, idx: usize) -> Option<(f64, f64)> {
+    if len < 2 || idx >= len {
+        return None;
+    }
+    let slot = (6isize) + 2 * (idx as isize) - (len as isize);
+    if (0..CANDIDATES.len() as isize).contains(&slot) {
+        return Some(CANDIDATES[slot as usize]);
+    }
+    let x = (7.83125 + (idx as f64 - (len as f64 - 1.0) / 2.0) * 1.6675).clamp(1.0, 15.0);
+    Some((x, 6.3))
+}
+
+pub(crate) fn kan_candidate_position(len: usize, idx: usize) -> Option<(f64, f64)> {
+    if len < 2 || idx >= len {
+        return None;
+    }
+    let slot = (4isize) + 2 * (idx as isize) - (len as isize);
+    if (0..CANDIDATES_KAN.len() as isize).contains(&slot) {
+        return Some(CANDIDATES_KAN[slot as usize]);
+    }
+    let x = (7.825 + (idx as f64 - (len as f64 - 1.0) / 2.0) * 2.3334).clamp(1.0, 15.0);
+    Some((x, 6.3))
+}
+
+fn majsoul_op_to_button(op_type: u8) -> Option<&'static str> {
+    match op_type {
+        2 => Some("chi"),
+        3 => Some("pon"),
+        4 | 5 | 6 => Some("kan"),
+        7 => Some("reach"),
+        8 => Some("tsumo"),
+        9 => Some("ron"),
+        10 => Some("ryukyoku"),
+        _ => None,
+    }
+}
+
 fn button_priority(op: &str, responding: bool) -> Option<u8> {
     match op {
         "none" => Some(0),
@@ -294,7 +383,34 @@ fn button_priority(op: &str, responding: bool) -> Option<u8> {
     }
 }
 
-fn button_position(options: &[Value], target_op: &str, responding: bool) -> Option<(f64, f64)> {
+fn button_position(
+    options: &[Value],
+    target_op: &str,
+    responding: bool,
+    majsoul_ops: Option<&MajsoulOpWindow>,
+    our_seat: u8,
+) -> Option<(f64, f64)> {
+    // Prefer the authoritative server operation_list when it matches our seat
+    // and includes the target op (so hidden/extra buttons never shift indices).
+    if let Some(win) = majsoul_ops.filter(|w| w.seat == our_seat) {
+        let mut ops = BTreeSet::new();
+        for op in &win.ops {
+            if let Some(name) = majsoul_op_to_button(op.op_type) {
+                if button_priority(name, responding).is_some() {
+                    ops.insert(name);
+                }
+            }
+        }
+        if !ops.is_empty() && (target_op == "none" || ops.contains(target_op)) {
+            ops.insert("none");
+            let mut sorted: Vec<&str> = ops.into_iter().collect();
+            sorted.sort_by_key(|op| (button_priority(op, responding).unwrap_or(u8::MAX), *op));
+            if let Some(idx) = sorted.iter().position(|op| *op == target_op) {
+                return BUTTONS.get(idx).copied();
+            }
+        }
+    }
+
     let mut ops = BTreeSet::new();
     for row in options {
         if let Some(kind) = row.get("kind").and_then(Value::as_str) {
@@ -313,6 +429,265 @@ fn button_position(options: &[Value], target_op: &str, responding: bool) -> Opti
     BUTTONS.get(idx).copied()
 }
 
+fn parse_ms_combination(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = raw
+        .split('|')
+        .filter(|s| !s.is_empty())
+        .map(|tok| ms_to_mjai(tok).unwrap_or(tok).to_string())
+        .collect();
+    out.sort_by(|a, b| compare_pai(a, b));
+    out
+}
+
+fn strip_red(tile: &str) -> &str {
+    tile.strip_suffix('r').unwrap_or(tile)
+}
+
+fn normalized_tiles(tiles: &[String]) -> Vec<String> {
+    let mut out = tiles.to_vec();
+    out.sort_by(|a, b| compare_pai(a, b));
+    out
+}
+
+fn normalized_base_tiles(tiles: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = tiles.iter().map(|t| strip_red(t).to_string()).collect();
+    out.sort_by(|a, b| compare_pai(a, b));
+    out
+}
+
+fn match_combination_index(candidates: &[Vec<String>], want: &[String]) -> Option<usize> {
+    if candidates.len() < 2 {
+        return None;
+    }
+    if !want.is_empty() {
+        let want_exact = normalized_tiles(want);
+        if let Some(idx) = candidates.iter().position(|c| *c == want_exact) {
+            return Some(idx);
+        }
+        let want_base = normalized_base_tiles(want);
+        let base_matches: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| normalized_base_tiles(c) == want_base)
+            .map(|(i, _)| i)
+            .collect();
+        if !base_matches.is_empty() {
+            // Prefer red-five combination when base tiles match and red wasn't distinguished.
+            return base_matches
+                .iter()
+                .copied()
+                .find(|&i| candidates[i].iter().any(|t| t.ends_with('r')))
+                .or_else(|| base_matches.first().copied());
+        }
+    }
+    // Never leave the popup stuck unanswered if a choice popup is definitely open.
+    Some(0)
+}
+
+/// Derive Majsoul's ordered chi combinations from hand + called tile as a
+/// fallback when live `operation_list` isn't available (e.g. unit tests / replays).
+fn infer_chi_combinations(hand: &[String], called: &str) -> Vec<Vec<String>> {
+    let base = strip_red(called);
+    let bytes = base.as_bytes();
+    if bytes.len() != 2 || !bytes[0].is_ascii_digit() || !matches!(bytes[1], b'm' | b'p' | b's') {
+        return Vec::new();
+    }
+    let num = (bytes[0] - b'0') as i32;
+    let suit = bytes[1] as char;
+    let variants_for = |n: i32| -> Vec<String> {
+        if !(1..=9).contains(&n) {
+            return Vec::new();
+        }
+        let plain = format!("{n}{suit}");
+        let mut out = Vec::new();
+        if n == 5 {
+            let red = format!("5{suit}r");
+            if hand.iter().any(|t| t == &red) {
+                out.push(red);
+            }
+        }
+        if hand.iter().any(|t| t == &plain) {
+            out.push(plain);
+        }
+        out
+    };
+    let mut combos = Vec::new();
+    for (da, db) in [(-2, -1), (-1, 1), (1, 2)] {
+        let va = variants_for(num + da);
+        let vb = variants_for(num + db);
+        for a in &va {
+            for b in &vb {
+                let mut pair = vec![a.clone(), b.clone()];
+                pair.sort_by(|x, y| compare_pai(x, y));
+                if !combos.contains(&pair) {
+                    combos.push(pair);
+                }
+            }
+        }
+    }
+    combos
+}
+
+fn infer_pon_combinations(hand: &[String], called: &str) -> Vec<Vec<String>> {
+    let base = strip_red(called);
+    let bytes = base.as_bytes();
+    if bytes.len() != 2 || bytes[0] != b'5' || !matches!(bytes[1], b'm' | b'p' | b's') {
+        return Vec::new();
+    }
+    let suit = bytes[1] as char;
+    let red = format!("5{suit}r");
+    let plain = format!("5{suit}");
+    let n_red = hand.iter().filter(|t| *t == &red).count();
+    let n_plain = hand.iter().filter(|t| *t == &plain).count();
+    if n_red >= 1 && n_plain >= 2 {
+        vec![vec![red, plain.clone()], vec![plain.clone(), plain]]
+    } else {
+        Vec::new()
+    }
+}
+
+fn extract_consumed(top: &Value, response: &BotResponse) -> Vec<String> {
+    if let Some(arr) = top.get("consumed").and_then(Value::as_array) {
+        let v: Vec<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect();
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    match &response.action {
+        MjaiEvent::Chi { consumed, .. } | MjaiEvent::Pon { consumed, .. } => consumed.to_vec(),
+        MjaiEvent::Ankan { consumed, .. } => consumed.to_vec(),
+        MjaiEvent::Kakan { pai, consumed, .. } => {
+            let mut v = consumed.to_vec();
+            v.push(pai.clone());
+            v
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn plan_meld_candidate_click(
+    action: &str,
+    responding: bool,
+    tile: Option<&str>,
+    top: &Value,
+    response: &BotResponse,
+    hand: &[String],
+    our_seat: u8,
+    majsoul_ops: Option<&MajsoulOpWindow>,
+) -> Option<NextClickPlan> {
+    let server_ops = majsoul_ops.filter(|w| w.seat == our_seat);
+    match action {
+        "chi" => {
+            let candidates: Vec<Vec<String>> = if let Some(win) = server_ops {
+                match win.ops.iter().find(|op| op.op_type == 2) {
+                    Some(op) => op.combination.iter().map(|s| parse_ms_combination(s)).collect(),
+                    None => return None,
+                }
+            } else {
+                infer_chi_combinations(hand, tile?)
+            };
+            if candidates.len() < 2 {
+                return None;
+            }
+            let want = extract_consumed(top, response);
+            let idx = match_combination_index(&candidates, &want)?;
+            let pt = candidate_position(candidates.len(), idx)?;
+            let combo_text = candidates[idx].join("+");
+            Some(NextClickPlan {
+                target: "candidate",
+                action: "chi_select".to_string(),
+                click_class: ClickClass::Candidate,
+                tile: combo_text.clone(),
+                label: format!("选择吃牌组合 {combo_text} ({}/{})", idx + 1, candidates.len()),
+                canvas: pt,
+            })
+        }
+        "pon" => {
+            let candidates: Vec<Vec<String>> = if let Some(win) = server_ops {
+                match win.ops.iter().find(|op| op.op_type == 3) {
+                    Some(op) => op.combination.iter().map(|s| parse_ms_combination(s)).collect(),
+                    None => return None,
+                }
+            } else {
+                infer_pon_combinations(hand, tile?)
+            };
+            if candidates.len() < 2 {
+                return None;
+            }
+            let want = extract_consumed(top, response);
+            let idx = match_combination_index(&candidates, &want)?;
+            let pt = candidate_position(candidates.len(), idx)?;
+            let combo_text = candidates[idx].join("+");
+            Some(NextClickPlan {
+                target: "candidate",
+                action: "pon_select".to_string(),
+                click_class: ClickClass::Candidate,
+                tile: combo_text.clone(),
+                label: format!("选择碰牌组合 {combo_text} ({}/{})", idx + 1, candidates.len()),
+                canvas: pt,
+            })
+        }
+        "kan" if !responding => {
+            let win = server_ops?;
+            let candidates: Vec<Vec<String>> = win
+                .ops
+                .iter()
+                .filter(|op| op.op_type == 4 || op.op_type == 6)
+                .flat_map(|op| op.combination.iter().map(|s| parse_ms_combination(s)))
+                .collect();
+            if candidates.len() < 2 {
+                return None;
+            }
+            let want_tile = tile
+                .map(String::from)
+                .or_else(|| match &response.action {
+                    MjaiEvent::Ankan { consumed, .. } => Some(consumed[0].clone()),
+                    MjaiEvent::Kakan { pai, .. } => Some(pai.clone()),
+                    _ => None,
+                });
+            let idx = want_tile
+                .as_deref()
+                .and_then(|wt| {
+                    let base = strip_red(wt);
+                    candidates
+                        .iter()
+                        .position(|c| c.first().is_some_and(|t| strip_red(t) == base))
+                })
+                .unwrap_or(0);
+            let pt = kan_candidate_position(candidates.len(), idx)?;
+            let tile_label = want_tile.unwrap_or_else(|| {
+                candidates[idx]
+                    .first()
+                    .map(|t| strip_red(t).to_string())
+                    .unwrap_or_else(|| "kan".to_string())
+            });
+            Some(NextClickPlan {
+                target: "candidate",
+                action: "kan_select".to_string(),
+                click_class: ClickClass::Candidate,
+                tile: tile_label.clone(),
+                label: format!("选择杠牌 {tile_label} ({}/{})", idx + 1, candidates.len()),
+                canvas: pt,
+            })
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct NextClickPlan {
+    target: &'static str,
+    action: String,
+    click_class: ClickClass,
+    tile: String,
+    label: String,
+    canvas: (f64, f64),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct SignalPlan {
     target: &'static str,
@@ -321,7 +696,7 @@ struct SignalPlan {
     tile: Option<String>,
     probability: f64,
     canvas: (f64, f64),
-    next_click: Option<(String, (f64, f64))>,
+    next_click: Option<NextClickPlan>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -337,7 +712,10 @@ pub struct NextClickSignal {
     pub win_frac_y: f64,
     pub norm_x: Option<f64>,
     pub norm_y: Option<f64>,
+    pub target: &'static str,
+    pub action: String,
     pub tile: String,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -422,7 +800,11 @@ fn normalize_point(x: f64, y: f64, bounds: Option<(i32, i32, i32, i32)>) -> (Opt
     )
 }
 
-fn plan_signal(response: &BotResponse, game: &GameStateSnapshot) -> Option<SignalPlan> {
+fn plan_signal(
+    response: &BotResponse,
+    game: &GameStateSnapshot,
+    majsoul_ops: Option<&MajsoulOpWindow>,
+) -> Option<SignalPlan> {
     if game.num_players != 4 {
         return None;
     }
@@ -472,12 +854,29 @@ fn plan_signal(response: &BotResponse, game: &GameStateSnapshot) -> Option<Signa
         });
     }
     let responding = context.get("kind").and_then(Value::as_str) == Some("response");
-    let canvas = button_position(options, action, responding)?;
+    let canvas = button_position(options, action, responding, majsoul_ops, our_seat)?;
     let next_click = if action == "reach" {
         tile.as_deref().and_then(|pai| {
-            tile_position(&me.tehai, me.drawn_tile.as_deref(), first, pai)
-                .map(|pt| (pai.to_string(), pt))
+            tile_position(&me.tehai, me.drawn_tile.as_deref(), first, pai).map(|pt| NextClickPlan {
+                target: "tile",
+                action: "discard".to_string(),
+                click_class: ClickClass::Tedashi,
+                tile: pai.to_string(),
+                label: format!("立直宣言切出 {pai}"),
+                canvas: pt,
+            })
         })
+    } else if matches!(action, "chi" | "pon" | "kan") {
+        plan_meld_candidate_click(
+            action,
+            responding,
+            tile.as_deref(),
+            top,
+            response,
+            &me.tehai,
+            our_seat,
+            majsoul_ops,
+        )
     } else {
         None
     };
@@ -548,14 +947,22 @@ fn build_signal(
     let (norm_x, norm_y) = normalize_point(x, y, bounds);
     let ix = x.round() as i32;
     let iy = y.round() as i32;
-    let next_click = plan.next_click.as_ref().map(|(tile, pt)| {
+    let next_click = plan.next_click.as_ref().map(|nc| {
         let (njx, njy, ndelay) = if humanize {
-            let (dx, dy) = sample_human_canvas_offset(ClickClass::Tedashi, rng);
-            (dx, dy, sample_riichi_follow_delay_ms(rng))
+            let (dx, dy) = sample_human_canvas_offset(nc.click_class, rng);
+            let d = match nc.click_class {
+                ClickClass::Candidate => sample_candidate_follow_delay_ms(rng),
+                _ => sample_riichi_follow_delay_ms(rng),
+            };
+            (dx, dy, d)
         } else {
-            (0.0, 0.0, 450)
+            let d = match nc.click_class {
+                ClickClass::Candidate => 380,
+                _ => 450,
+            };
+            (0.0, 0.0, d)
         };
-        let n_canvas = (pt.0 + njx, pt.1 + njy);
+        let n_canvas = (nc.canvas.0 + njx, nc.canvas.1 + njy);
         let (nx, ny) = screen_point(client_rect, n_canvas);
         let (nfx, nfy) = window_fraction(nx, ny, win_rect);
         let (nnx, nny) = normalize_point(nx, ny, bounds);
@@ -571,18 +978,23 @@ fn build_signal(
             win_frac_y: nfy,
             norm_x: nnx,
             norm_y: nny,
-            tile: tile.clone(),
+            target: nc.target,
+            action: nc.action.clone(),
+            tile: nc.tile.clone(),
+            label: nc.label.clone(),
         }
     });
     let our_seat = game.our_seat.unwrap_or(0);
     let me = game.players.iter().find(|p| p.seat == our_seat);
     let bakaze_str = game.bakaze.clone();
     let round = format!("{}{}局", wind_label(&bakaze_str), game.kyoku);
-    let act_text = match (&plan.tile, plan.action.as_str()) {
-        (Some(t), "discard") => format!("切出 {t}"),
-        (Some(t), "reach") => format!("立直（随后切出 {t}）"),
-        (Some(t), other) => format!("{} {t}", action_label(other)),
-        (None, other) => action_label(other).to_string(),
+    let act_text = match (&plan.tile, plan.action.as_str(), &plan.next_click) {
+        (Some(t), "discard", _) => format!("切出 {t}"),
+        (Some(t), "reach", _) => format!("立直（随后切出 {t}）"),
+        (Some(t), other, Some(nc)) => format!("{} {t}（{}）", action_label(other), nc.label),
+        (None, other, Some(nc)) => format!("{}（{}）", action_label(other), nc.label),
+        (Some(t), other, None) => format!("{} {t}", action_label(other)),
+        (None, other, None) => action_label(other).to_string(),
     };
     let summary = format!(
         "{round} {}本场 第{}巡：{act_text}（{:.1}%），点击 ({ix}, {iy})",
@@ -694,7 +1106,12 @@ pub fn spawn<R: Runtime>(app: tauri::AppHandle<R>, state: AppState) {
                     }
                     let Some(snapshot) = state.game_tracker.lock().await.snapshot() else { continue; };
                     if last_posted.as_ref() == Some(&snapshot) { continue; }
-                    let Some(sig_plan) = plan_signal(&response, &snapshot) else { continue; };
+                    let majsoul_ops = state
+                        .capture_diagnostics
+                        .lock()
+                        .ok()
+                        .and_then(|d| d.latest_majsoul_ops.clone());
+                    let Some(sig_plan) = plan_signal(&response, &snapshot, majsoul_ops.as_ref()) else { continue; };
 
                     let Some(hwnd) = crate::overlay::win::foreground_game()
                         .or_else(crate::overlay::win::find_game)
@@ -823,7 +1240,7 @@ mod tests {
     fn signal_plan_rejects_stale_and_covers_discard_and_reach() {
         let (mut response, mut game) = fixture();
         let rect = crate::overlay::GameRect { x: 0, y: 0, width: 1920, height: 1080 };
-        let discard_plan = plan_signal(&response, &game).expect("discard signal");
+        let discard_plan = plan_signal(&response, &game, None).expect("discard signal");
         assert_eq!(discard_plan.target, "tile");
         assert_eq!(discard_plan.action, "discard");
         let mut rng = rand::rng();
@@ -834,15 +1251,18 @@ mod tests {
         assert!(discard_sig.summary.contains("切出 9p"));
 
         game.honba += 1;
-        assert!(plan_signal(&response, &game).is_none());
+        assert!(plan_signal(&response, &game, None).is_none());
         game.honba -= 1;
 
         response.meta.as_mut().unwrap()["options"][1]["probability"] = serde_json::json!(0.9);
-        let reach_plan = plan_signal(&response, &game).expect("reach signal");
+        let reach_plan = plan_signal(&response, &game, None).expect("reach signal");
         assert_eq!(reach_plan.target, "button");
         assert_eq!(reach_plan.action, "reach");
         assert_eq!(reach_plan.canvas, BUTTONS[1]);
-        assert_eq!(reach_plan.next_click.as_ref().unwrap().0, "1m");
+        let nc = reach_plan.next_click.as_ref().unwrap();
+        assert_eq!(nc.tile, "1m");
+        assert_eq!(nc.target, "tile");
+        assert_eq!(nc.action, "discard");
     }
 
     #[test]
@@ -883,7 +1303,7 @@ mod tests {
 
         let (response, game) = fixture();
         let rect = crate::overlay::GameRect { x: 100, y: 50, width: 1600, height: 900 };
-        let sig_plan = plan_signal(&response, &game).unwrap();
+        let sig_plan = plan_signal(&response, &game, None).unwrap();
         let mut rng = rand::rng();
         let signal = build_signal(&sig_plan, &game, 460792, rect, rect, Some((0, 0, 1920, 1080)), false, &mut rng);
         post_signal(port, &signal).expect("HTTP POST should succeed");
@@ -901,7 +1321,7 @@ mod tests {
     fn context_history_keeps_only_recent_three_records() {
         let (response, game) = fixture();
         let rect = crate::overlay::GameRect { x: 0, y: 0, width: 1920, height: 1080 };
-        let sig_plan = plan_signal(&response, &game).unwrap();
+        let sig_plan = plan_signal(&response, &game, None).unwrap();
         let mut control = Control::default();
         let mut rng = rand::rng();
         for i in 1..=5 {
@@ -920,7 +1340,12 @@ mod tests {
     #[test]
     fn humanized_delay_and_scatter_stay_within_safe_bounds() {
         let mut rng = rand::rng();
-        for class in [ClickClass::Tsumogiri, ClickClass::Tedashi, ClickClass::Button] {
+        for class in [
+            ClickClass::Tsumogiri,
+            ClickClass::Tedashi,
+            ClickClass::Button,
+            ClickClass::Candidate,
+        ] {
             let mut delays = Vec::with_capacity(400);
             for _ in 0..400 {
                 let d = sample_human_delay_ms(class, &mut rng);
@@ -936,16 +1361,20 @@ mod tests {
                         assert!((-0.50..=0.55).contains(&dx), "button dx out of hitbox: {dx}");
                         assert!((-0.32..=0.20).contains(&dy), "button dy out of hitbox: {dy}");
                     }
+                    ClickClass::Candidate => {
+                        assert!((-0.30..=0.30).contains(&dx), "candidate dx out of hitbox: {dx}");
+                        assert!((-0.20..=0.20).contains(&dy), "candidate dy out of hitbox: {dy}");
+                    }
                 }
             }
             delays.sort_unstable();
             let med = delays[delays.len() / 2];
-            assert!((500..=2600).contains(&med), "unexpected median for {class:?}: {med}ms");
+            assert!((350..=2600).contains(&med), "unexpected median for {class:?}: {med}ms");
         }
 
         let (response, game) = fixture();
         let rect = crate::overlay::GameRect { x: 0, y: 0, width: 1920, height: 1080 };
-        let plan = plan_signal(&response, &game).unwrap();
+        let plan = plan_signal(&response, &game, None).unwrap();
         assert_eq!(plan.click_class, ClickClass::Tsumogiri);
         let sig = build_signal(&plan, &game, 460792, rect, rect, Some((0, 0, 1920, 1080)), true, &mut rng);
         assert!(sig.delay_ms >= 250);
@@ -954,5 +1383,140 @@ mod tests {
         let (expected_sx, expected_sy) = screen_point(rect, (sig.canvas_x, sig.canvas_y));
         assert_eq!(sig.x, expected_sx.round() as i32);
         assert_eq!(sig.y, expected_sy.round() as i32);
+    }
+
+    #[test]
+    fn chi_pon_kan_multi_option_candidate_selection() {
+        use crate::capture::diagnostics::MajsoulOperation;
+        use serde_json::json;
+
+        let game: GameStateSnapshot = serde_json::from_value(json!({
+            "bakaze":"E","kyoku":1,"honba":0,"kyotaku":0,"oya":0,"current_player":0,
+            "turn_count":5,"phase":"wait_response","is_done":false,"num_players":4,"our_seat":1,"dora_markers":[],
+            "players":[
+                {"seat":0,"tehai":[],"melds":[],"river":[{"tile":"5m","tedashi":true,"is_riichi":false}],"score":25000,
+                 "riichi_declared":false,"riichi_stage":false,"double_riichi":false,"riichi_declaration_index":null,"drawn_tile":null},
+                {"seat":1,"tehai":["3m","4m","6m","7m","5pr","5p","6p","1s","2s","3s","9s","E","E"],"melds":[],"river":[],"score":25000,
+                 "riichi_declared":false,"riichi_stage":false,"double_riichi":false,"riichi_declaration_index":null,"drawn_tile":null}
+            ]
+        })).unwrap();
+
+        // 1) Single chi combination -> NO secondary click.
+        let single_ops = MajsoulOpWindow {
+            seat: 1,
+            action_name: "ActionDiscardTile".into(),
+            ops: vec![MajsoulOperation { op_type: 2, combination: vec!["4m|6m".into()] }],
+        };
+        let chi_resp: BotResponse = serde_json::from_value(json!({
+            "type":"chi","actor":1,"target":0,"pai":"5m","consumed":["4m","6m"],
+            "meta":{
+                "decision_context":{"actor":1,"bakaze":"E","kyoku":1,"honba":0,"discards":0,"kind":"response","target":0,"target_discards":1,
+                    "hand":["1s","2s","3m","3s","4m","5p","5pr","6m","6p","7m","9s","E","E"]},
+                "options":[
+                    {"kind":"chi","tile":"5m","consumed":["4m","6m"],"probability":0.85},
+                    {"kind":"none","tile":null,"probability":0.15}
+                ]
+            }
+        })).unwrap();
+        let single_plan = plan_signal(&chi_resp, &game, Some(&single_ops)).unwrap();
+        assert_eq!(single_plan.action, "chi");
+        assert!(single_plan.next_click.is_none());
+
+        // 2) Three chi combinations -> picks middle card (slot 5) for 4m+6m, right card (slot 7) for 6m+7m.
+        let tri_ops = MajsoulOpWindow {
+            seat: 1,
+            action_name: "ActionDiscardTile".into(),
+            ops: vec![MajsoulOperation {
+                op_type: 2,
+                combination: vec!["3m|4m".into(), "4m|6m".into(), "6m|7m".into()],
+            }],
+        };
+        let mid_plan = plan_signal(&chi_resp, &game, Some(&tri_ops)).unwrap();
+        let mid_nc = mid_plan.next_click.as_ref().expect("mid chi candidate");
+        assert_eq!(mid_nc.target, "candidate");
+        assert_eq!(mid_nc.action, "chi_select");
+        assert_eq!(mid_nc.canvas, CANDIDATES[5]);
+
+        let mut high_resp = chi_resp.clone();
+        high_resp.meta.as_mut().unwrap()["options"][0]["consumed"] = json!(["6m", "7m"]);
+        let high_plan = plan_signal(&high_resp, &game, Some(&tri_ops)).unwrap();
+        assert_eq!(high_plan.next_click.as_ref().unwrap().canvas, CANDIDATES[7]);
+
+        // 3) Fallback without server ops derives the exact same 3 combinations from hand.
+        let fallback_plan = plan_signal(&high_resp, &game, None).unwrap();
+        assert_eq!(fallback_plan.next_click.as_ref().unwrap().canvas, CANDIDATES[7]);
+
+        // 4) Red-5 vs plain-5 chi combinations: ["0p|6p", "5p|6p"].
+        let red_ops = MajsoulOpWindow {
+            seat: 1,
+            action_name: "ActionDiscardTile".into(),
+            ops: vec![MajsoulOperation {
+                op_type: 2,
+                combination: vec!["0p|6p".into(), "5p|6p".into()],
+            }],
+        };
+        let mut red_resp = chi_resp.clone();
+        red_resp.meta.as_mut().unwrap()["options"][0]["tile"] = json!("7p");
+        red_resp.meta.as_mut().unwrap()["options"][0]["consumed"] = json!(["5pr", "6p"]);
+        let red_plan = plan_signal(&red_resp, &game, Some(&red_ops)).unwrap();
+        assert_eq!(red_plan.next_click.as_ref().unwrap().canvas, CANDIDATES[4]);
+
+        red_resp.meta.as_mut().unwrap()["options"][0]["consumed"] = json!(["5p", "6p"]);
+        let plain_plan = plan_signal(&red_resp, &game, Some(&red_ops)).unwrap();
+        assert_eq!(plain_plan.next_click.as_ref().unwrap().canvas, CANDIDATES[6]);
+
+        // 5) Pon with red-5 choice: ["0p|5p", "5p|5p"].
+        let pon_ops = MajsoulOpWindow {
+            seat: 1,
+            action_name: "ActionDiscardTile".into(),
+            ops: vec![MajsoulOperation {
+                op_type: 3,
+                combination: vec!["0p|5p".into(), "5p|5p".into()],
+            }],
+        };
+        let pon_resp: BotResponse = serde_json::from_value(json!({
+            "type":"pon","actor":1,"target":0,"pai":"5p","consumed":["5pr","5p"],
+            "meta":{
+                "decision_context":{"actor":1,"bakaze":"E","kyoku":1,"honba":0,"discards":0,"kind":"response","target":0,"target_discards":1,
+                    "hand":["1s","2s","3m","3s","4m","5p","5pr","6m","6p","7m","9s","E","E"]},
+                "options":[
+                    {"kind":"pon","tile":"5p","consumed":["5pr","5p"],"probability":0.9},
+                    {"kind":"none","tile":null,"probability":0.1}
+                ]
+            }
+        })).unwrap();
+        let pon_plan = plan_signal(&pon_resp, &game, Some(&pon_ops)).unwrap();
+        assert_eq!(pon_plan.next_click.as_ref().unwrap().action, "pon_select");
+        assert_eq!(pon_plan.next_click.as_ref().unwrap().canvas, CANDIDATES[4]);
+
+        // 6) Multiple own-turn kans (ankan + kakan) -> uses CANDIDATES_KAN.
+        let kan_game: GameStateSnapshot = serde_json::from_value(json!({
+            "bakaze":"E","kyoku":1,"honba":0,"kyotaku":0,"oya":1,"current_player":0,
+            "turn_count":4,"phase":"wait_act","is_done":false,"num_players":4,"our_seat":0,"dora_markers":[],
+            "players":[{"seat":0,"tehai":["1m","1m","1m","1m","9p"],"melds":[],"river":[],"score":25000,
+                "riichi_declared":false,"riichi_stage":false,"double_riichi":false,"riichi_declaration_index":null,"drawn_tile":"9p"}]
+        })).unwrap();
+        let kan_ops = MajsoulOpWindow {
+            seat: 0,
+            action_name: "ActionDealTile".into(),
+            ops: vec![
+                MajsoulOperation { op_type: 4, combination: vec!["1m|1m|1m|1m".into()] },
+                MajsoulOperation { op_type: 6, combination: vec!["9p|9p|9p|9p".into()] },
+            ],
+        };
+        let kan_resp: BotResponse = serde_json::from_value(json!({
+            "type":"kakan","actor":0,"pai":"9p","consumed":["9p","9p","9p"],
+            "meta":{
+                "decision_context":{"actor":0,"bakaze":"E","kyoku":1,"honba":0,"discards":0,"hand":["1m","1m","1m","1m","9p"]},
+                "options":[
+                    {"kind":"kan","tile":"9p","probability":0.8},
+                    {"kind":"discard","tile":"9p","probability":0.2}
+                ]
+            }
+        })).unwrap();
+        let kan_plan = plan_signal(&kan_resp, &kan_game, Some(&kan_ops)).unwrap();
+        let kan_nc = kan_plan.next_click.as_ref().expect("kan candidate");
+        assert_eq!(kan_nc.action, "kan_select");
+        assert_eq!(kan_nc.canvas, CANDIDATES_KAN[4]);
     }
 }
