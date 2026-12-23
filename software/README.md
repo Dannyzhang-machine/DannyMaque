@@ -1,6 +1,6 @@
 # 赤枢 · DannyMaque 使用说明与设计思路
 
-本文面向 **Windows 桌面端安装包版本（`DannyMaque-Setup-v1.0.2.exe`）**，包含两大部分：
+本文面向 **Windows 桌面端安装包版本（`DannyMaque-Setup-v1.0.3.exe`）**，包含两大部分：
 1. **系统设计思路与核心机制**（为什么这样设计、各模块解决什么问题）；
 2. **完整安装与配置指南**（重点标出**必须由用户亲自手动完成的步骤**，因为涉及系统证书、管理员驱动权限、Python/CUDA 环境以及第三方应用的系统级操控授权，软件不会也无法越权代办）。
 
@@ -53,8 +53,8 @@
 
 ### 4. 零 Token 内置本地假模型 + 闭环确认与自动补点（`core/codex_fake_model.rs`）
 - **核心想法**：将「发牌局决策坐标 → 调用 Computer Use 点击」改造成一个**本地 OpenAI Responses API 兼容的规则假模型**（运行在 `127.0.0.1:23411/v1`）：
-  - **正常情况**：不经 Transformer、不做分词与加解密，**0 Token 消耗**，收到 `/decision` 后直接生成一条人类可读的牌局记录文本 + `mcp__cua_repl/js` 点击工具调用。
-  - **客户端发包闭环校验与自动补点**：通过 MITM 实时监听雀魂客户端发往服务端的 `.lq.FastTest.inputOperation` / `.lq.FastTest.inputChiPengGang` 上行包，确认点击已被游戏真正接受后在「最近 3 轮执行上下文」原地更新为 **`已完成`**；若超时未检测到客户端发包，自动重算实时窗口坐标并以零离散正中补点重试（最多 2 次）。
+  - **正常情况**：不经 Transformer、不做分词与加解密，**0 Token 消耗**，收到 `/decision` 后直接生成一条人类可读的牌局记录文本 + `mcp__cua_repl/js` 点击工具调用；切手牌时采用间隔 `90ms` 的自然两连点（按钮仍严格单点），彻底避免 Unity 瞬移点击偶发只抬牌不打出，同时兼容单击与双击出牌模式。
+  - **客户端发包闭环校验与自动补点**：通过 MITM 实时监听雀魂客户端发往服务端的 `.lq.FastTest.inputOperation` / `.lq.FastTest.inputChiPengGang` 上行包，确认点击已被游戏真正接受后在「最近 3 轮执行上下文」原地更新为 **`已完成`** 并即时通过 `POST /cancel` 清理队列中未执行的残留补点；若超时未检测到客户端发包，自动重算实时窗口坐标并以零离散正中补点重试（最多 2 次）；等待期间若用户手动操作（含手动点跳过）会自动中止本次自动点击。
   - **预热与保活机制**：开启自动出牌时立即在后台预绑定雀魂窗口，点亮 Computer Use 活跃态；回合间长时间等待（他家思考、结算动画等）通过每 25 秒一次 3ms 无副作用心跳维持会话常驻，避免掉出活跃态后的冷启动卡顿。
   - **异常兜底**：当 Computer Use 工具返回 `false` / `CHISHU_CLICK_ERR` 或出现无法处理的意外时，自动将上下文裁剪为**最近 3 轮完整对话**（保持 `call_id` 配对完整，防止上下文爆炸），转发给配置的上游真实大模型或返回 `[CHISHU_ESCALATION]` 交由主模型接管。
 
@@ -92,7 +92,7 @@
 
 ### 步骤 1：运行 Windows 安装包
 
-1. 从 [Releases (`v1.0.2`)](https://github.com/Dannyzhang-machine/DannyMaque/releases/latest) 下载 **`DannyMaque-Setup-v1.0.2.exe`**。
+1. 从 [Releases (`v1.0.3`)](https://github.com/Dannyzhang-machine/DannyMaque/releases/latest) 下载 **`DannyMaque-Setup-v1.0.3.exe`**。
 2. 双击运行安装向导，阅读并同意非商业许可协议，选择安装目录（默认 `%LOCALAPPDATA%\DannyMaque`，无需管理员即可安装且目录可写）。
 3. 勾选创建桌面快捷方式（Steam 版雀魂推荐勾选「管理员模式」快捷方式）。
 

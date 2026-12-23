@@ -8,11 +8,11 @@
 
 ## 快速下载（Windows 安装包与模型）
 
-请前往 [**Releases (`v1.0.2` · 最新)**](https://github.com/Dannyzhang-machine/DannyMaque/releases/latest) 下载：
+请前往 [**Releases (`v1.0.3` · 最新)**](https://github.com/Dannyzhang-machine/DannyMaque/releases/latest) 下载：
 
 | 发布文件 | 说明 | 大小 |
 |---|---|---:|
-| **`DannyMaque-Setup-v1.0.2.exe`** | **Windows 一键安装包**（已内置 Release 版主程序、WinDivert 2.2.2 驱动、独立推理组件及全部 4 份「牛刀小试」自训模型；v1.0.2 新增极简模式、浅色彩虹渐变 UI、客户端发包闭环确认与自动补点、虚拟机渲染延迟与动画缓冲优化） | ~164 MB |
+| **`DannyMaque-Setup-v1.0.3.exe`** | **Windows 一键安装包**（已内置 Release 版主程序、WinDivert 2.2.2 驱动、独立推理组件及全部 4 份「牛刀小试」自训模型；v1.0.3 彻底修复手牌偶发只抬牌不出牌与过期补点竞态，含极简模式与客户端发包闭环确认） | ~164 MB |
 | `NiuDaoXiaoShi_v1.pt` | **牛刀小试模型（默认主力策略 $\pi^\dagger$）**——当前自训综合最强版本，6 模型 48,000 局循环赛第 1 名（均顺 `2.4752`，放铳率 `12.27%`） | 54.4 MB |
 | `NiuDaoXiaoShi_Saint3_v1.pt` | **牛刀小试·雀圣守备版**——针对雀圣三星避四规则训练，段位分第 1 名（放铳率 `10.69%`），可在设置中一键切换 | 54.4 MB |
 | `NiuDaoXiaoShi_Situation_Vh.pt` | **牛刀小试·场况与读牌模型 $V_h$**——终局顺位概率、动作后预计顺位、三家听牌概率与放铳估计 | 58.3 MB |

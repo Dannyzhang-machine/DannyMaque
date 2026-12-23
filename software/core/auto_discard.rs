@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use tauri::{Emitter, Runtime};
 
 pub const SIGNAL_PATH: &str = "/decision";
+pub const CANCEL_PATH: &str = "/cancel";
 pub const CONTEXT_LIMIT: usize = 3;
 const SIGNAL_TIMEOUT: Duration = Duration::from_millis(400);
 /// Typical inference + Codex `cua_repl` round-trip latency subtracted from
@@ -1186,6 +1187,27 @@ fn post_signal(port: u16, signal: &DecisionSignal) -> Result<(), String> {
     Ok(())
 }
 
+fn post_cancel(port: u16, decision_id: u64) {
+    if port == 0 || decision_id == 0 {
+        return;
+    }
+    let body = format!("{{\"decision_id\":{decision_id}}}");
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) else {
+        return;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let req = format!(
+        "POST {CANCEL_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(req.as_bytes());
+    let _ = stream.flush();
+    let mut buf = [0u8; 64];
+    let _ = stream.read(&mut buf);
+}
+
 enum ConfirmOutcome {
     ClientAction(String),
     StateAdvanced,
@@ -1367,13 +1389,26 @@ pub fn spawn<R: Runtime>(app: tauri::AppHandle<R>, state: AppState) {
                     let port = auto_cfg.signal_port;
                     let app_h = app.clone();
                     let st = state.clone();
+                    // Capture client outbound action sequence BEFORE sleeping so
+                    // manual clicks (including manual "跳过") during pre-POST wait
+                    // are detected immediately and never followed by a stale click.
+                    let (start_client_seq, client_notify) = match st.capture_diagnostics.lock() {
+                        Ok(diag) => (diag.client_action_seq, diag.client_action_notify.clone()),
+                        Err(_) => (0, std::sync::Arc::new(tokio::sync::Notify::new())),
+                    };
                     tauri::async_runtime::spawn(async move {
                         if signal.delay_ms > 0 {
                             tokio::time::sleep(Duration::from_millis(signal.delay_ms)).await;
-                            // Abort cleanly if the user toggled auto-play off or the turn already advanced.
+                            // Abort cleanly if the user toggled auto-play off, manually acted,
+                            // or the turn already advanced.
                             let ctl_gen = st.auto_discard.lock().await.generation;
                             if ctl_gen != generation {
                                 return;
+                            }
+                            if let Ok(diag) = st.capture_diagnostics.lock() {
+                                if diag.client_action_seq > start_client_seq {
+                                    return;
+                                }
                             }
                             let still_same_turn = st
                                 .game_tracker
@@ -1387,10 +1422,6 @@ pub fn spawn<R: Runtime>(app: tauri::AppHandle<R>, state: AppState) {
                             }
                         }
 
-                        let (start_client_seq, client_notify) = match st.capture_diagnostics.lock() {
-                            Ok(diag) => (diag.client_action_seq, diag.client_action_notify.clone()),
-                            Err(_) => (0, std::sync::Arc::new(tokio::sync::Notify::new())),
-                        };
                         let verify_started = Instant::now();
 
                         for attempt in 0..=MAX_CLICK_RETRIES {
@@ -1500,6 +1531,7 @@ pub fn spawn<R: Runtime>(app: tauri::AppHandle<R>, state: AppState) {
                             .await
                             {
                                 ConfirmOutcome::ClientAction(desc) => {
+                                    let _ = tokio::task::spawn_blocking(move || post_cancel(port, decision_id)).await;
                                     let elapsed_ms = verify_started.elapsed().as_millis();
                                     let detail = if attempt == 0 {
                                         format!("客户端已发包({desc}) · {elapsed_ms}ms")
@@ -1513,6 +1545,7 @@ pub fn spawn<R: Runtime>(app: tauri::AppHandle<R>, state: AppState) {
                                     return;
                                 }
                                 ConfirmOutcome::StateAdvanced => {
+                                    let _ = tokio::task::spawn_blocking(move || post_cancel(port, decision_id)).await;
                                     let elapsed_ms = verify_started.elapsed().as_millis();
                                     let detail = if attempt == 0 {
                                         format!("牌局已推进 · {elapsed_ms}ms")
@@ -1525,7 +1558,10 @@ pub fn spawn<R: Runtime>(app: tauri::AppHandle<R>, state: AppState) {
                                     }
                                     return;
                                 }
-                                ConfirmOutcome::Aborted => return,
+                                ConfirmOutcome::Aborted => {
+                                    let _ = tokio::task::spawn_blocking(move || post_cancel(port, decision_id)).await;
+                                    return;
+                                }
                                 ConfirmOutcome::TimedOut => {
                                     if attempt == MAX_CLICK_RETRIES {
                                         let mut control = st.auto_discard.lock().await;

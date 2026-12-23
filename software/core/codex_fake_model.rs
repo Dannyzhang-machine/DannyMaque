@@ -157,6 +157,22 @@ impl FakeModelHub {
         self.notify.notify_waiters();
     }
 
+    pub fn cancel_decision(&self, decision_id: u64) -> usize {
+        if decision_id == 0 {
+            return 0;
+        }
+        let mut q = self.pending.lock().unwrap();
+        let before = q.len();
+        q.retain(|item| {
+            item.payload
+                .get("decision_id")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                != decision_id
+        });
+        before.saturating_sub(q.len())
+    }
+
     fn has_pending_signal(&self) -> bool {
         let mut q = self.pending.lock().unwrap();
         while let Some(front) = q.front() {
@@ -719,8 +735,8 @@ fn inspect_chat_escalation(body: &Value) -> (Option<String>, Option<Value>) {
     (None, None)
 }
 
-const CUA_REPL_HELPERS_JS: &str = r#"if (globalThis.__chishuClickVer !== 4) {
-  globalThis.__chishuClickVer = 4;
+const CUA_REPL_HELPERS_JS: &str = r#"if (globalThis.__chishuClickVer !== 6) {
+  globalThis.__chishuClickVer = 6;
   const readImageSize = (b) => {
     if (!b || b.length < 24) return null;
     if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47) {
@@ -787,7 +803,7 @@ const CUA_REPL_HELPERS_JS: &str = r#"if (globalThis.__chishuClickVer !== 4) {
     }
     return st;
   };
-  globalThis.__chishuClick = async (wantHwnd, fx, fy, cx, cy, fallbackX, fallbackY, forceRefresh) => {
+  globalThis.__chishuClick = async (wantHwnd, fx, fy, cx, cy, fallbackX, fallbackY, forceRefresh, isTile) => {
     const computePoint = (st) => {
       if (fx !== null && fy !== null) return [Math.round(st.w * fx), Math.round(st.h * fy)];
       if (cx !== null && cy !== null) {
@@ -799,6 +815,18 @@ const CUA_REPL_HELPERS_JS: &str = r#"if (globalThis.__chishuClickVer !== 4) {
     const performClick = async (st, pt) => {
       const opts = st.screenshotId ? { screenshotId: st.screenshotId } : undefined;
       await st.app.click(pt, opts);
+      // For hand tiles only: in Majsoul Unity Input System inside a VM, a
+      // single teleport-click sometimes only hovers/raises the tile on frame 1.
+      // A second tap ~90ms later immediately discards a raised tile and is a
+      // harmless no-op if tap 1 already discarded (hand is locked immediately).
+      // Guard tap 2 independently so an expiry after tap 1 never triggers an
+      // extra refresh + duplicate click pair.
+      if (isTile) {
+        await new Promise((r) => setTimeout(r, 90));
+        try {
+          await st.app.click(pt, opts);
+        } catch (_tap2Err) {}
+      }
     };
     let st = await globalThis.__chishuEnsure(wantHwnd, !!forceRefresh);
     let pt = computePoint(st);
@@ -869,6 +897,11 @@ fn build_cua_repl_click_js(sig: &Value, fallback_x: i32, fallback_y: i32) -> Str
         .and_then(Value::as_u64)
         .unwrap_or(0)
         > 0;
+    let is_tile = sig
+        .get("target")
+        .and_then(Value::as_str)
+        .map(|t| t == "tile")
+        .unwrap_or(false);
     let fx_js = win_fx.map(|v| format!("{v:.6}")).unwrap_or_else(|| "null".into());
     let fy_js = win_fy.map(|v| format!("{v:.6}")).unwrap_or_else(|| "null".into());
     let cx_js = canvas_x.map(|v| format!("{v:.6}")).unwrap_or_else(|| "null".into());
@@ -876,7 +909,7 @@ fn build_cua_repl_click_js(sig: &Value, fallback_x: i32, fallback_y: i32) -> Str
     format!(
         r#"try {{
 {CUA_REPL_HELPERS_JS}
-  await globalThis.__chishuClick({hwnd}, {fx_js}, {fy_js}, {cx_js}, {cy_js}, {fallback_x}, {fallback_y}, {force_refresh});
+  await globalThis.__chishuClick({hwnd}, {fx_js}, {fy_js}, {cx_js}, {cy_js}, {fallback_x}, {fallback_y}, {force_refresh}, {is_tile});
 }} catch (err) {{
   nodeRepl.write("CHISHU_CLICK_ERR:" + (err?.message || String(err)));
 }}"#
@@ -1413,6 +1446,11 @@ async fn handle_connection(mut stream: TcpStream, hub: Arc<FakeModelHub>) {
         "/decision" => {
             hub.push_signal(body);
             write_json_response(&mut stream, 200, "OK", &json!({ "ok": true, "queued": true })).await;
+        }
+        "/cancel" => {
+            let did = body.get("decision_id").and_then(Value::as_u64).unwrap_or(0);
+            let removed = hub.cancel_decision(did);
+            write_json_response(&mut stream, 200, "OK", &json!({ "ok": true, "removed": removed })).await;
         }
         "/v1/responses" | "/responses" => {
             handle_responses(&mut stream, &hub, &cfg, auth.as_deref(), &body).await;
@@ -2168,6 +2206,21 @@ mod tests {
             { "type": "function_call_output", "call_id": "c3", "output": "CHISHU_CLICK_OK:standby" },
         ]);
         assert_eq!(count_cua_outputs_and_tail_keepalives(Some(&sample_input)), (3, 2));
+
+        // 8. Verify POST /cancel removes stale queued retries for a confirmed decision_id.
+        hub.push_signal(json!({ "decision_id": 77, "x": 100, "y": 200, "target": "tile" }));
+        assert!(hub.has_pending_signal());
+        let cancel_body = r#"{"decision_id":77}"#;
+        let cancel_raw = raw_http(
+            port,
+            &format!(
+                "POST /cancel HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cancel_body}",
+                cancel_body.len()
+            ),
+        )
+        .await;
+        assert!(cancel_raw.contains("\"removed\":1"));
+        assert!(!hub.has_pending_signal());
 
         stop.notify_waiters();
     }
