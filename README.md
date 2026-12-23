@@ -12,7 +12,7 @@
 
 | 发布文件 | 说明 | 大小 |
 |---|---|---:|
-| **`DannyMaque-Setup-v1.0.2.exe`** | **Windows 一键安装包**（已内置 Release 版主程序、WinDivert 2.2.2 驱动、独立推理组件及全部 4 份「牛刀小试」自训模型；v1.0.2 新增极简模式、浅色彩虹渐变 UI、客户端发包闭环确认与自动补点、虚拟机渲染延迟与持续按压优化） | ~164 MB |
+| **`DannyMaque-Setup-v1.0.2.exe`** | **Windows 一键安装包**（已内置 Release 版主程序、WinDivert 2.2.2 驱动、独立推理组件及全部 4 份「牛刀小试」自训模型；v1.0.2 新增极简模式、浅色彩虹渐变 UI、客户端发包闭环确认与自动补点、虚拟机渲染延迟与动画缓冲优化） | ~164 MB |
 | `NiuDaoXiaoShi_v1.pt` | **牛刀小试模型（默认主力策略 $\pi^\dagger$）**——当前自训综合最强版本，6 模型 48,000 局循环赛第 1 名（均顺 `2.4752`，放铳率 `12.27%`） | 54.4 MB |
 | `NiuDaoXiaoShi_Saint3_v1.pt` | **牛刀小试·雀圣守备版**——针对雀圣三星避四规则训练，段位分第 1 名（放铳率 `10.69%`），可在设置中一键切换 | 54.4 MB |
 | `NiuDaoXiaoShi_Situation_Vh.pt` | **牛刀小试·场况与读牌模型 $V_h$**——终局顺位概率、动作后预计顺位、三家听牌概率与放铳估计 | 58.3 MB |
@@ -38,7 +38,7 @@ DannyMaque/
 │   ├── core/                    # 精选核心源码（展示关键实现思路，非完整桌面工程）
 │   │   ├── windivert.rs         # WinDivert 2.2.2 进程级透明流量重定向
 │   │   ├── auto_discard.rs      # 16:9 牌桌几何映射 + 拟人延迟/离散 + 发包闭环确认与自动补点
-│   │   ├── codex_fake_model.rs  # 零 Token 内置 Codex 本地假模型 + Computer Use 持续按压适配
+│   │   ├── codex_fake_model.rs  # 零 Token 内置 Codex 本地假模型 + Computer Use 适配
 │   │   ├── human_telemetry.rs   # 只读人类点击特征采集（时间 / 位置 / 轨迹）
 │   │   └── chishu_models.py     # 自训模型（π / V_h / GRP）PyTorch + CUDA Graph 推理封装
 │   ├── scripts/

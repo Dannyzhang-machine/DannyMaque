@@ -719,8 +719,8 @@ fn inspect_chat_escalation(body: &Value) -> (Option<String>, Option<Value>) {
     (None, None)
 }
 
-const CUA_REPL_HELPERS_JS: &str = r#"if (globalThis.__chishuClickVer !== 3) {
-  globalThis.__chishuClickVer = 3;
+const CUA_REPL_HELPERS_JS: &str = r#"if (globalThis.__chishuClickVer !== 4) {
+  globalThis.__chishuClickVer = 4;
   const readImageSize = (b) => {
     if (!b || b.length < 24) return null;
     if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47) {
@@ -787,7 +787,7 @@ const CUA_REPL_HELPERS_JS: &str = r#"if (globalThis.__chishuClickVer !== 3) {
     }
     return st;
   };
-  globalThis.__chishuClick = async (wantHwnd, fx, fy, cx, cy, fallbackX, fallbackY, forceRefresh, holdMs) => {
+  globalThis.__chishuClick = async (wantHwnd, fx, fy, cx, cy, fallbackX, fallbackY, forceRefresh) => {
     const computePoint = (st) => {
       if (fx !== null && fy !== null) return [Math.round(st.w * fx), Math.round(st.h * fy)];
       if (cx !== null && cy !== null) {
@@ -797,10 +797,8 @@ const CUA_REPL_HELPERS_JS: &str = r#"if (globalThis.__chishuClickVer !== 3) {
       return [fallbackX, fallbackY];
     };
     const performClick = async (st, pt) => {
-      const opts = {};
-      if (st.screenshotId) opts.screenshotId = st.screenshotId;
-      if (holdMs > 0) opts.durationMs = holdMs;
-      await st.app.click(pt, Object.keys(opts).length ? opts : undefined);
+      const opts = st.screenshotId ? { screenshotId: st.screenshotId } : undefined;
+      await st.app.click(pt, opts);
     };
     let st = await globalThis.__chishuEnsure(wantHwnd, !!forceRefresh);
     let pt = computePoint(st);
@@ -871,13 +869,6 @@ fn build_cua_repl_click_js(sig: &Value, fallback_x: i32, fallback_y: i32) -> Str
         .and_then(Value::as_u64)
         .unwrap_or(0)
         > 0;
-    // Hold mouseDown across ~2-3 frames so Majsoul's Laya3D tile raycaster in a
-    // low-FPS VM reliably registers both hover and click instead of only raising
-    // the tile on an instantaneous 0ms pulse.
-    let hold_ms: u32 = match sig.get("target").and_then(Value::as_str) {
-        Some("button") | Some("candidate") => 60,
-        _ => 95,
-    };
     let fx_js = win_fx.map(|v| format!("{v:.6}")).unwrap_or_else(|| "null".into());
     let fy_js = win_fy.map(|v| format!("{v:.6}")).unwrap_or_else(|| "null".into());
     let cx_js = canvas_x.map(|v| format!("{v:.6}")).unwrap_or_else(|| "null".into());
@@ -885,7 +876,7 @@ fn build_cua_repl_click_js(sig: &Value, fallback_x: i32, fallback_y: i32) -> Str
     format!(
         r#"try {{
 {CUA_REPL_HELPERS_JS}
-  await globalThis.__chishuClick({hwnd}, {fx_js}, {fy_js}, {cx_js}, {cy_js}, {fallback_x}, {fallback_y}, {force_refresh}, {hold_ms});
+  await globalThis.__chishuClick({hwnd}, {fx_js}, {fy_js}, {cx_js}, {cy_js}, {fallback_x}, {fallback_y}, {force_refresh});
 }} catch (err) {{
   nodeRepl.write("CHISHU_CLICK_ERR:" + (err?.message || String(err)));
 }}"#
