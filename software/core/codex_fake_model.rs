@@ -122,6 +122,8 @@ impl FakeModelHub {
                         .and_then(Value::as_str)
                         .unwrap_or("二段操作");
                     let follow = json!({
+                        "decision_id": payload.get("decision_id").cloned().unwrap_or(json!(0)),
+                        "retry_attempt": payload.get("retry_attempt").cloned().unwrap_or(json!(0)),
                         "x": nx,
                         "y": ny,
                         "canvas_x": nc.get("canvas_x"),
@@ -717,7 +719,8 @@ fn inspect_chat_escalation(body: &Value) -> (Option<String>, Option<Value>) {
     (None, None)
 }
 
-const CUA_REPL_HELPERS_JS: &str = r#"if (typeof globalThis.__chishuClick !== "function") {
+const CUA_REPL_HELPERS_JS: &str = r#"if (globalThis.__chishuClickVer !== 3) {
+  globalThis.__chishuClickVer = 3;
   const readImageSize = (b) => {
     if (!b || b.length < 24) return null;
     if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47) {
@@ -784,7 +787,7 @@ const CUA_REPL_HELPERS_JS: &str = r#"if (typeof globalThis.__chishuClick !== "fu
     }
     return st;
   };
-  globalThis.__chishuClick = async (wantHwnd, fx, fy, cx, cy, fallbackX, fallbackY) => {
+  globalThis.__chishuClick = async (wantHwnd, fx, fy, cx, cy, fallbackX, fallbackY, forceRefresh, holdMs) => {
     const computePoint = (st) => {
       if (fx !== null && fy !== null) return [Math.round(st.w * fx), Math.round(st.h * fy)];
       if (cx !== null && cy !== null) {
@@ -793,14 +796,20 @@ const CUA_REPL_HELPERS_JS: &str = r#"if (typeof globalThis.__chishuClick !== "fu
       }
       return [fallbackX, fallbackY];
     };
-    let st = await globalThis.__chishuEnsure(wantHwnd, false);
+    const performClick = async (st, pt) => {
+      const opts = {};
+      if (st.screenshotId) opts.screenshotId = st.screenshotId;
+      if (holdMs > 0) opts.durationMs = holdMs;
+      await st.app.click(pt, Object.keys(opts).length ? opts : undefined);
+    };
+    let st = await globalThis.__chishuEnsure(wantHwnd, !!forceRefresh);
     let pt = computePoint(st);
     try {
-      await st.app.click(pt, st.screenshotId ? { screenshotId: st.screenshotId } : undefined);
+      await performClick(st, pt);
     } catch (_firstErr) {
       st = await globalThis.__chishuEnsure(wantHwnd, true);
       pt = computePoint(st);
-      await st.app.click(pt, st.screenshotId ? { screenshotId: st.screenshotId } : undefined);
+      await performClick(st, pt);
     }
     nodeRepl.write(`CHISHU_CLICK_OK:${pt[0]},${pt[1]}`);
   };
@@ -857,6 +866,18 @@ fn build_cua_repl_click_js(sig: &Value, fallback_x: i32, fallback_y: i32) -> Str
     let win_fy = sig.get("win_frac_y").and_then(Value::as_f64);
     let canvas_x = sig.get("canvas_x").and_then(Value::as_f64);
     let canvas_y = sig.get("canvas_y").and_then(Value::as_f64);
+    let force_refresh = sig
+        .get("retry_attempt")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        > 0;
+    // Hold mouseDown across ~2-3 frames so Majsoul's Laya3D tile raycaster in a
+    // low-FPS VM reliably registers both hover and click instead of only raising
+    // the tile on an instantaneous 0ms pulse.
+    let hold_ms: u32 = match sig.get("target").and_then(Value::as_str) {
+        Some("button") | Some("candidate") => 60,
+        _ => 95,
+    };
     let fx_js = win_fx.map(|v| format!("{v:.6}")).unwrap_or_else(|| "null".into());
     let fy_js = win_fy.map(|v| format!("{v:.6}")).unwrap_or_else(|| "null".into());
     let cx_js = canvas_x.map(|v| format!("{v:.6}")).unwrap_or_else(|| "null".into());
@@ -864,7 +885,7 @@ fn build_cua_repl_click_js(sig: &Value, fallback_x: i32, fallback_y: i32) -> Str
     format!(
         r#"try {{
 {CUA_REPL_HELPERS_JS}
-  await globalThis.__chishuClick({hwnd}, {fx_js}, {fy_js}, {cx_js}, {cy_js}, {fallback_x}, {fallback_y});
+  await globalThis.__chishuClick({hwnd}, {fx_js}, {fy_js}, {cx_js}, {cy_js}, {fallback_x}, {fallback_y}, {force_refresh}, {hold_ms});
 }} catch (err) {{
   nodeRepl.write("CHISHU_CLICK_ERR:" + (err?.message || String(err)));
 }}"#
@@ -1551,13 +1572,21 @@ async fn handle_responses(
     let cy = (sig["y"].as_f64().unwrap_or(0.0) * cfg.coord_scale).round() as i32;
     let summary = format_decision_message(&sig);
     hub.stats.lock().unwrap().rule_clicks_emitted += 1;
+    let retry_attempt = sig
+        .get("retry_attempt")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let tool_label = match tool.as_ref() {
-        Some(ToolKind::CuaReplJs) => Some("已下发 Codex cua_repl/js".to_string()),
-        Some(ToolKind::ComputerCall) => Some("已下发 Codex computer_call".to_string()),
-        Some(ToolKind::Function { name, .. }) => Some(format!("已下发 Codex 工具 {name}")),
+        Some(ToolKind::CuaReplJs) if retry_attempt > 0 => {
+            Some(format!("补点第{retry_attempt}次已下发 cua_repl/js"))
+        }
+        Some(ToolKind::CuaReplJs) => Some("已下发 cua_repl/js，等待客户端确认".to_string()),
+        Some(ToolKind::ComputerCall) => Some("已下发 computer_call，等待客户端确认".to_string()),
+        Some(ToolKind::Function { name, .. }) => Some(format!("已下发 {name}，等待客户端确认")),
         None => None,
     };
-    hub.record_ui_event("dispatched", &sig, tool_label);
+    let status = if retry_attempt > 0 { "retrying" } else { "dispatched" };
+    hub.record_ui_event(status, &sig, tool_label);
 
     let resp = make_responses_payload(model_id, &summary, tool.as_ref(), Some((cx, cy)), Some(&sig));
     if use_stream {

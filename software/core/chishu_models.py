@@ -71,8 +71,20 @@ def training_root() -> Path:
     return Path(__file__).resolve().parents[3] / "training"
 
 
+def import_policy():
+    """仅把 policy 加入 sys.path（极简模式/仅部署出牌模型时，不导入 mjvalue / mjgrp 与 Rust 扩展）。"""
+    root = training_root()
+    policy_dir = root / "policy"
+    if not (policy_dir / "mjpolicy").is_dir():
+        raise FileNotFoundError(f"找不到出牌模型代码目录 {policy_dir}（可用环境变量 ChiShu_TRAINING_DIR 指定）")
+    path = str(policy_dir)
+    if path not in sys.path:
+        sys.path.insert(0, path)
+    return root
+
+
 def import_training():
-    """把 training/{value,policy,grp} 加入 sys.path（与 mjselfplay.import_deps 相同的做法）。"""
+    """把 training/{value,policy,grp} 加入 sys.path（仅场况模型 V_h + GRP 需要）。"""
     root = training_root()
     if not (root / "value" / "mjvalue").is_dir():
         raise FileNotFoundError(f"找不到训练代码目录 {root}（可用环境变量 ChiShu_TRAINING_DIR 指定）")
@@ -86,16 +98,23 @@ def import_training():
     return root
 
 
-def checkpoint_kind(path: str) -> str:
-    """'mortal' | 'policy' | 'unknown'，只读 checkpoint 的键，不建网络。"""
+def load_checkpoint_with_kind(path: str) -> tuple[str, dict | None]:
+    """一次 torch.load 同时判定类型并返回 state dict，避免 55MB 权重被重复加载两遍。"""
     import torch  # noqa: PLC0415
 
     state = torch.load(path, map_location="cpu", weights_only=True)
     if isinstance(state, dict) and {"mortal", "current_dqn", "config"} <= set(state):
-        return "mortal"
+        return "mortal", state
     if isinstance(state, dict) and str(state.get("kind", "")).startswith("policy") and "model" in state:
-        return "policy"
-    return "unknown"
+        return "policy", state
+    return "unknown", None
+
+
+def checkpoint_kind(path: str) -> str:
+    """'mortal' | 'policy' | 'unknown'，只读 checkpoint 的键，不建网络。"""
+    kind, state = load_checkpoint_with_kind(path)
+    del state
+    return kind
 
 
 class _Graphed:
@@ -145,13 +164,15 @@ class PolicyEngine:
     is_oracle = False
     version = 4
 
-    def __init__(self, path: str, device, *, name: str = "policy", precision: str = "fp32"):
+    def __init__(self, path: str, device, *, name: str = "policy", precision: str = "fp32", ckpt: dict | None = None):
+        import gc  # noqa: PLC0415
         import torch  # noqa: PLC0415
 
-        import_training()
+        import_policy()
         from mjpolicy.model import PolicyConfig, PolicyModel  # noqa: PLC0415
 
-        ckpt = torch.load(path, map_location="cpu", weights_only=True)
+        if ckpt is None:
+            ckpt = torch.load(path, map_location="cpu", weights_only=True)
         if not str(ckpt.get("kind", "")).startswith("policy"):
             raise ValueError(f"{path} 不是出牌模型 checkpoint（kind={ckpt.get('kind')}）")
         cfg = PolicyConfig(**ckpt["config"])
@@ -159,12 +180,16 @@ class PolicyEngine:
             raise ValueError("软件目前只支持 B0 出牌模型（B1 需要在对局中维护事件 token）")
         model = PolicyModel(cfg)
         model.load_state_dict(ckpt["model"])
+        iteration = ckpt.get("iteration")
+        # Release CPU state_dict copy immediately to cut peak RAM usage.
+        del ckpt
+        gc.collect()
         self.model = place(model, device, precision)
         self.device = device
         self.precision = precision
         self.dtype = input_dtype(precision)
         self.name = name
-        self.iteration = ckpt.get("iteration")
+        self.iteration = iteration
         self.parameters = sum(p.numel() for p in model.parameters())
         self.enable_quick_eval = True
         self.enable_rule_based_agari_guard = True
@@ -235,6 +260,7 @@ class Analyzer:
     """自身视角场况模型 V_h（+ GRP 先验）。输入与训练时相同：v4 观测、本局事件 token、局况 10 维、本局开始时 GRP。"""
 
     def __init__(self, vh_path: str, grp_path: str, device, platform: int, precision: str = "fp32"):
+        import gc  # noqa: PLC0415
         import torch  # noqa: PLC0415
 
         import_training()
@@ -251,10 +277,13 @@ class Analyzer:
             raise ValueError("场况模型需要 v2 结构（GRP 先验、局况 10 维、读牌头）")
         vh = ValueModel(cfg)
         vh.load_state_dict(ckpt["model"])
+        del ckpt
         self.vh = place(vh, device, precision)
         g = torch.load(grp_path, map_location="cpu", weights_only=True)
         grp = GRPModel(GRPConfig(**g["config"]))
         grp.load_state_dict({k: v.float() if v.is_floating_point() else v for k, v in g["model"].items()})
+        del g
+        gc.collect()
         self.grp = place(grp, device, precision)
         self.precision = precision
         self.dtype = input_dtype(precision)

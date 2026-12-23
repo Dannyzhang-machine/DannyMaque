@@ -2,6 +2,7 @@
 language = "zh-CN"
 first_run_completed = true
 close_action = "ask"
+run_mode = "detailed"
 
 [logging]
 dir = "./logs"
@@ -47,3 +48,4 @@ upstream_api_key = ""
 upstream_model = ""
 human_telemetry_enabled = false
 humanize_enabled = true
+extra_delay_ms = 500

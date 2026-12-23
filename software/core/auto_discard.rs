@@ -21,7 +21,7 @@ use serde_json::Value;
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{Emitter, Runtime};
 
 pub const SIGNAL_PATH: &str = "/decision";
@@ -30,6 +30,20 @@ const SIGNAL_TIMEOUT: Duration = Duration::from_millis(400);
 /// Typical inference + Codex `cua_repl` round-trip latency subtracted from
 /// sampled human reaction time when scheduling the pre-POST wait.
 const PIPELINE_OVERHEAD_MS: u64 = 250;
+/// Cap on pre-POST delay so Majsoul's 5s base turn timer is respected.
+const MAX_PRE_POST_DELAY_MS: u64 = 4800;
+/// Base grace window after `StartKyoku` (`ActionNewRound`) so Turn-0 clicks
+/// wait for Majsoul's dealing animation (especially dealer 14-tile deal in a VM)
+/// to finish before firing.
+const ROUND_START_BASE_GRACE_MS: u64 = 3300;
+/// Base grace window after our own `Chi` / `Pon` / `Kan` meld event so the
+/// follow-up discard waits for Majsoul's call calligraphy + meld slide animation.
+const MELD_ANIMATION_BASE_GRACE_MS: u64 = 1600;
+/// Maximum automatic re-click attempts when Majsoul's client does not emit an
+/// outbound `inputOperation` / `inputChiPengGang` packet after a click.
+const MAX_CLICK_RETRIES: u32 = 2;
+const INITIAL_CONFIRM_TIMEOUT_MS: u64 = 2100;
+const RETRY_CONFIRM_TIMEOUT_MS: u64 = 1500;
 
 /// Action category for the fitted human reaction-time & spatial-scatter model
 /// (`human_clicks_20261221.jsonl`, 193/203 human actions after dropping the
@@ -98,25 +112,26 @@ pub(crate) fn sample_candidate_follow_delay_ms(rng: &mut impl Rng) -> u64 {
 /// projecting to physical screen pixels & window fractions).
 pub(crate) fn sample_human_canvas_offset(class: ClickClass, rng: &mut impl Rng) -> (f64, f64) {
     let (mx, sx, min_x, max_x, my, sy, min_y, max_y) = match class {
-        // Fitted on n=58 tsumogiri clicks (tile half-width 0.395, height ~1.2).
+        // Fitted on n=58 tsumogiri clicks, clamped strictly inside tile center
+        // so small windows (e.g. 720p VM) never clip an adjacent tile seam.
         ClickClass::Tsumogiri => (
-            0.0014_f64, 0.1389_f64, -0.28_f64, 0.26_f64,
-            -0.1986_f64, 0.1337_f64, -0.48_f64, 0.14_f64,
+            0.0014_f64, 0.10_f64, -0.18_f64, 0.18_f64,
+            -0.12_f64, 0.10_f64, -0.28_f64, 0.12_f64,
         ),
-        // Fitted on n=130 tedashi clicks.
+        // Fitted on n=130 tedashi clicks, clamped safely inside the tile body.
         ClickClass::Tedashi => (
-            -0.0450_f64, 0.1233_f64, -0.28_f64, 0.24_f64,
-            -0.2277_f64, 0.1464_f64, -0.50_f64, 0.14_f64,
+            -0.025_f64, 0.10_f64, -0.18_f64, 0.18_f64,
+            -0.12_f64, 0.10_f64, -0.28_f64, 0.12_f64,
         ),
         // Fitted on n=64..68 action-button clicks (button width ~1.9, height ~0.85).
         ClickClass::Button => (
-            0.1174_f64, 0.2838_f64, -0.50_f64, 0.55_f64,
-            -0.1402_f64, 0.1457_f64, -0.32_f64, 0.20_f64,
+            0.06_f64, 0.20_f64, -0.38_f64, 0.42_f64,
+            -0.06_f64, 0.10_f64, -0.22_f64, 0.16_f64,
         ),
         // Tight safe scatter inside a secondary chi/pon/kan candidate card (card ~1.4 x 1.05).
         ClickClass::Candidate => (
-            0.0_f64, 0.13_f64, -0.30_f64, 0.30_f64,
-            0.0_f64, 0.09_f64, -0.20_f64, 0.20_f64,
+            0.0_f64, 0.11_f64, -0.24_f64, 0.24_f64,
+            0.0_f64, 0.08_f64, -0.18_f64, 0.18_f64,
         ),
     };
     let dx = (mx + sx * sample_standard_normal(rng)).clamp(min_x, max_x);
@@ -127,7 +142,11 @@ pub(crate) fn sample_human_canvas_offset(class: ClickClass, rng: &mut impl Rng) 
 #[derive(Debug, Clone, Serialize)]
 pub struct AutoPlayRecord {
     pub id: u64,
-    /// `"posted"` (HTTP POST sent) | `"dispatched"` (Codex tool_call emitted) | `"escalated"` (error / fallback)
+    pub decision_id: u64,
+    /// `"posted"` (HTTP POST sent) | `"dispatched"` (Codex tool_call emitted) |
+    /// `"retrying"` (no client packet observed, auto-retrying) |
+    /// `"confirmed"` (client outbound packet or turn advance confirmed) |
+    /// `"escalated"` (error / unconfirmed after retries)
     pub status: &'static str,
     pub summary: String,
     pub action: String,
@@ -147,19 +166,44 @@ pub struct Control {
     pub enabled: bool,
     pub generation: u64,
     pub next_record_id: u64,
+    pub next_decision_id: u64,
     pub history: VecDeque<AutoPlayRecord>,
 }
 
 impl Control {
+    pub fn alloc_decision_id(&mut self) -> u64 {
+        self.next_decision_id += 1;
+        self.next_decision_id
+    }
+
     pub fn push_record(
         &mut self,
         status: &'static str,
         signal: &DecisionSignal,
         detail: Option<String>,
     ) -> Vec<AutoPlayRecord> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if signal.decision_id > 0 {
+            if let Some(existing) = self
+                .history
+                .iter_mut()
+                .rev()
+                .find(|r| r.decision_id == signal.decision_id)
+            {
+                if existing.status != "confirmed" || status == "confirmed" {
+                    existing.status = status;
+                    existing.x = signal.x;
+                    existing.y = signal.y;
+                    existing.detail = detail;
+                    existing.ts_ms = now_ms;
+                }
+                return self.history.iter().cloned().collect();
+            }
+        }
         self.next_record_id += 1;
         let rec = AutoPlayRecord {
             id: self.next_record_id,
+            decision_id: signal.decision_id,
             status,
             summary: signal.summary.clone(),
             action: signal.action.clone(),
@@ -171,7 +215,7 @@ impl Control {
             round: signal.game.round.clone(),
             turn: signal.game.turn,
             detail,
-            ts_ms: chrono::Utc::now().timestamp_millis(),
+            ts_ms: now_ms,
         };
         if self.history.len() >= CONTEXT_LIMIT {
             self.history.pop_front();
@@ -180,12 +224,55 @@ impl Control {
         self.history.iter().cloned().collect()
     }
 
+    pub fn update_decision_status(
+        &mut self,
+        decision_id: u64,
+        status: &'static str,
+        detail: Option<String>,
+    ) -> Option<Vec<AutoPlayRecord>> {
+        if decision_id == 0 {
+            return None;
+        }
+        let existing = self
+            .history
+            .iter_mut()
+            .rev()
+            .find(|r| r.decision_id == decision_id)?;
+        if existing.status == "confirmed" && status != "confirmed" {
+            return None;
+        }
+        existing.status = status;
+        existing.detail = detail;
+        existing.ts_ms = chrono::Utc::now().timestamp_millis();
+        Some(self.history.iter().cloned().collect())
+    }
+
     pub fn push_json_record(
         &mut self,
         status: &'static str,
         signal: &Value,
         detail: Option<String>,
     ) -> Vec<AutoPlayRecord> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let decision_id = signal
+            .get("decision_id")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if decision_id > 0 {
+            if let Some(existing) = self
+                .history
+                .iter_mut()
+                .rev()
+                .find(|r| r.decision_id == decision_id)
+            {
+                if existing.status != "confirmed" || status == "confirmed" {
+                    existing.status = status;
+                    existing.detail = detail;
+                    existing.ts_ms = now_ms;
+                }
+                return self.history.iter().cloned().collect();
+            }
+        }
         self.next_record_id += 1;
         let summary = crate::codex_fake_model::format_decision_message(signal);
         let action = signal
@@ -215,6 +302,7 @@ impl Control {
             .unwrap_or(0) as u32;
         let rec = AutoPlayRecord {
             id: self.next_record_id,
+            decision_id,
             status,
             summary,
             action,
@@ -226,7 +314,7 @@ impl Control {
             round,
             turn,
             detail,
-            ts_ms: chrono::Utc::now().timestamp_millis(),
+            ts_ms: now_ms,
         };
         if self.history.len() >= CONTEXT_LIMIT {
             self.history.pop_front();
@@ -737,6 +825,8 @@ pub struct DecisionGameContext {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DecisionSignal {
+    pub decision_id: u64,
+    pub retry_attempt: u32,
     pub x: i32,
     pub y: i32,
     pub canvas_x: f64,
@@ -925,6 +1015,7 @@ pub(crate) fn window_fraction(x: f64, y: f64, win_rect: crate::overlay::GameRect
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_signal(
     plan: &SignalPlan,
     game: &GameStateSnapshot,
@@ -933,13 +1024,22 @@ fn build_signal(
     win_rect: crate::overlay::GameRect,
     bounds: Option<(i32, i32, i32, i32)>,
     humanize: bool,
+    extra_delay_ms: u64,
+    decision_id: u64,
+    retry_attempt: u32,
     rng: &mut impl Rng,
 ) -> DecisionSignal {
-    let (jitter_x, jitter_y, delay_ms) = if humanize {
-        let (dx, dy) = sample_human_canvas_offset(plan.click_class, rng);
-        (dx, dy, sample_human_delay_ms(plan.click_class, rng))
-    } else {
+    let (jitter_x, jitter_y, delay_ms) = if retry_attempt > 0 {
+        // Automatic retry aims dead-center with zero extra pre-POST wait.
         (0.0, 0.0, 0)
+    } else if humanize {
+        let (dx, dy) = sample_human_canvas_offset(plan.click_class, rng);
+        let d = sample_human_delay_ms(plan.click_class, rng)
+            .saturating_add(extra_delay_ms)
+            .min(MAX_PRE_POST_DELAY_MS);
+        (dx, dy, d)
+    } else {
+        (0.0, 0.0, extra_delay_ms.min(MAX_PRE_POST_DELAY_MS))
     };
     let final_canvas = (plan.canvas.0 + jitter_x, plan.canvas.1 + jitter_y);
     let (x, y) = screen_point(client_rect, final_canvas);
@@ -947,18 +1047,27 @@ fn build_signal(
     let (norm_x, norm_y) = normalize_point(x, y, bounds);
     let ix = x.round() as i32;
     let iy = y.round() as i32;
+    let follow_extra = extra_delay_ms.min(500);
     let next_click = plan.next_click.as_ref().map(|nc| {
-        let (njx, njy, ndelay) = if humanize {
+        let (njx, njy, ndelay) = if retry_attempt > 0 {
+            let d = match nc.click_class {
+                ClickClass::Candidate => 420u64.saturating_add(follow_extra).min(1800),
+                _ => 480u64.saturating_add(follow_extra).min(1800),
+            };
+            (0.0, 0.0, d)
+        } else if humanize {
             let (dx, dy) = sample_human_canvas_offset(nc.click_class, rng);
             let d = match nc.click_class {
                 ClickClass::Candidate => sample_candidate_follow_delay_ms(rng),
                 _ => sample_riichi_follow_delay_ms(rng),
-            };
+            }
+            .saturating_add(follow_extra)
+            .min(1800);
             (dx, dy, d)
         } else {
             let d = match nc.click_class {
-                ClickClass::Candidate => 380,
-                _ => 450,
+                ClickClass::Candidate => 380u64.saturating_add(follow_extra).min(1800),
+                _ => 450u64.saturating_add(follow_extra).min(1800),
             };
             (0.0, 0.0, d)
         };
@@ -986,6 +1095,11 @@ fn build_signal(
     });
     let our_seat = game.our_seat.unwrap_or(0);
     let me = game.players.iter().find(|p| p.seat == our_seat);
+    let turn = if game.turn_count > 0 {
+        game.turn_count
+    } else {
+        me.map(|p| p.river.len() as u32 + 1).unwrap_or(1)
+    };
     let bakaze_str = game.bakaze.clone();
     let round = format!("{}{}局", wind_label(&bakaze_str), game.kyoku);
     let act_text = match (&plan.tile, plan.action.as_str(), &plan.next_click) {
@@ -997,9 +1111,8 @@ fn build_signal(
         (None, other, None) => action_label(other).to_string(),
     };
     let summary = format!(
-        "{round} {}本场 第{}巡：{act_text}（{:.1}%），点击 ({ix}, {iy})",
+        "{round} {}本场 第{turn}巡：{act_text}（{:.1}%），点击 ({ix}, {iy})",
         game.honba,
-        game.turn_count,
         plan.probability * 100.0
     );
     let game_ctx = DecisionGameContext {
@@ -1008,7 +1121,7 @@ fn build_signal(
         kyoku: game.kyoku,
         honba: game.honba,
         kyotaku: game.kyotaku,
-        turn: game.turn_count,
+        turn,
         our_seat,
         oya: game.oya,
         score: me.map(|p| p.score).unwrap_or(0),
@@ -1018,6 +1131,8 @@ fn build_signal(
         riichi_declared: me.map(|p| p.riichi_declared).unwrap_or(false),
     };
     DecisionSignal {
+        decision_id,
+        retry_attempt,
         x: ix,
         y: iy,
         canvas_x: final_canvas.0,
@@ -1071,11 +1186,66 @@ fn post_signal(port: u16, signal: &DecisionSignal) -> Result<(), String> {
     Ok(())
 }
 
+enum ConfirmOutcome {
+    ClientAction(String),
+    StateAdvanced,
+    Aborted,
+    TimedOut,
+}
+
+async fn wait_for_click_confirmation(
+    st: &AppState,
+    generation: u64,
+    expected_snapshot: &GameStateSnapshot,
+    start_client_seq: u64,
+    notify: &std::sync::Arc<tokio::sync::Notify>,
+    timeout: Duration,
+) -> ConfirmOutcome {
+    let deadline = Instant::now() + timeout;
+    loop {
+        // 1) Check outbound Majsoul client RPC (`inputOperation` / `inputChiPengGang`).
+        if let Ok(diag) = st.capture_diagnostics.lock() {
+            if diag.client_action_seq > start_client_seq {
+                let desc = diag
+                    .last_client_action
+                    .as_ref()
+                    .map(|a| a.describe())
+                    .unwrap_or_else(|| "客户端操作".to_string());
+                return ConfirmOutcome::ClientAction(desc);
+            }
+        }
+        // 2) Check if user toggled auto-play off or game ended.
+        if st.auto_discard.lock().await.generation != generation {
+            return ConfirmOutcome::Aborted;
+        }
+        // 3) Fallback: check if server already advanced game state.
+        let still_same_turn = st
+            .game_tracker
+            .lock()
+            .await
+            .snapshot()
+            .as_ref()
+            == Some(expected_snapshot);
+        if !still_same_turn {
+            return ConfirmOutcome::StateAdvanced;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return ConfirmOutcome::TimedOut;
+        }
+        let step = (deadline - now).min(Duration::from_millis(120));
+        let notified = notify.notified();
+        let _ = tokio::time::timeout(step, notified).await;
+    }
+}
+
 pub fn spawn<R: Runtime>(app: tauri::AppHandle<R>, state: AppState) {
     let mut responses = state.bot_response_bus.subscribe();
     let mut events = state.mjai_bus.subscribe();
     tauri::async_runtime::spawn(async move {
         let mut last_posted: Option<GameStateSnapshot> = None;
+        let mut last_round_start: Option<Instant> = None;
+        let mut last_our_meld_at: Option<Instant> = None;
         loop {
             tokio::select! {
                 biased;
@@ -1083,7 +1253,25 @@ pub fn spawn<R: Runtime>(app: tauri::AppHandle<R>, state: AppState) {
                     match event {
                         Ok(MjaiEvent::StartGame { .. } | MjaiEvent::EndGame { .. }) => {
                             last_posted = None;
+                            last_round_start = None;
+                            last_our_meld_at = None;
                             set_enabled(&app, &state, false).await;
+                        }
+                        Ok(MjaiEvent::StartKyoku { .. }) => {
+                            last_round_start = Some(Instant::now());
+                            last_our_meld_at = None;
+                        }
+                        Ok(
+                            MjaiEvent::Chi { actor, .. }
+                            | MjaiEvent::Pon { actor, .. }
+                            | MjaiEvent::Daiminkan { actor, .. }
+                            | MjaiEvent::Ankan { actor, .. }
+                            | MjaiEvent::Kakan { actor, .. },
+                        ) => {
+                            let our_seat = state.game_tracker.lock().await.our_seat();
+                            if our_seat == Some(actor) {
+                                last_our_meld_at = Some(Instant::now());
+                            }
                         }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
@@ -1127,9 +1315,14 @@ pub fn spawn<R: Runtime>(app: tauri::AppHandle<R>, state: AppState) {
 
                     last_posted = Some(snapshot.clone());
                     let expected_snapshot = snapshot.clone();
-                    let generation = state.auto_discard.lock().await.generation;
+                    let (generation, decision_id) = {
+                        let mut ctl = state.auto_discard.lock().await;
+                        let did = ctl.alloc_decision_id();
+                        (ctl.generation, did)
+                    };
                     let humanize = auto_cfg.humanize_enabled;
-                    let signal = {
+                    let extra_delay_ms = auto_cfg.extra_delay_ms;
+                    let mut signal = {
                         let mut rng = rand::rng();
                         build_signal(
                             &sig_plan,
@@ -1139,9 +1332,38 @@ pub fn spawn<R: Runtime>(app: tauri::AppHandle<R>, state: AppState) {
                             win_rect,
                             virtual_screen_bounds(),
                             humanize,
+                            extra_delay_ms,
+                            decision_id,
+                            0,
                             &mut rng,
                         )
                     };
+                    // Ensure Turn-0 clicks wait out Majsoul's round-start dealing animation.
+                    if let Some(rs) = last_round_start {
+                        let grace_ms = ROUND_START_BASE_GRACE_MS
+                            .saturating_add(extra_delay_ms)
+                            .min(4200);
+                        let elapsed_ms = rs.elapsed().as_millis() as u64;
+                        if elapsed_ms < grace_ms {
+                            let rem = grace_ms - elapsed_ms;
+                            if signal.delay_ms < rem {
+                                signal.delay_ms = rem;
+                            }
+                        }
+                    }
+                    // Ensure post-chi/pon/kan discards wait out Majsoul's meld animation.
+                    if let Some(ms_at) = last_our_meld_at {
+                        let grace_ms = MELD_ANIMATION_BASE_GRACE_MS
+                            .saturating_add(extra_delay_ms.min(500))
+                            .min(2600);
+                        let elapsed_ms = ms_at.elapsed().as_millis() as u64;
+                        if elapsed_ms < grace_ms {
+                            let rem = grace_ms - elapsed_ms;
+                            if signal.delay_ms < rem {
+                                signal.delay_ms = rem;
+                            }
+                        }
+                    }
                     let port = auto_cfg.signal_port;
                     let app_h = app.clone();
                     let st = state.clone();
@@ -1164,35 +1386,161 @@ pub fn spawn<R: Runtime>(app: tauri::AppHandle<R>, state: AppState) {
                                 return;
                             }
                         }
-                        let mut sig_for_post = signal.clone();
-                        sig_for_post.ts_ms = chrono::Utc::now().timestamp_millis();
-                        let res = tokio::task::spawn_blocking(move || post_signal(port, &sig_for_post)).await;
-                        match res {
-                            Ok(Ok(())) => {
+
+                        let (start_client_seq, client_notify) = match st.capture_diagnostics.lock() {
+                            Ok(diag) => (diag.client_action_seq, diag.client_action_notify.clone()),
+                            Err(_) => (0, std::sync::Arc::new(tokio::sync::Notify::new())),
+                        };
+                        let verify_started = Instant::now();
+
+                        for attempt in 0..=MAX_CLICK_RETRIES {
+                            let current_sig = if attempt == 0 {
+                                signal.clone()
+                            } else {
+                                // Re-sample live Majsoul window rect and aim dead-center on retry.
+                                let live_hwnd = crate::overlay::win::foreground_game()
+                                    .or_else(crate::overlay::win::find_game)
+                                    .unwrap_or(hwnd);
+                                let live_rect = crate::overlay::win::client_rect(live_hwnd).unwrap_or(rect);
+                                let live_win = crate::overlay::win::window_rect(live_hwnd).unwrap_or(live_rect);
+                                let mut rng = rand::rng();
+                                build_signal(
+                                    &sig_plan,
+                                    &expected_snapshot,
+                                    live_hwnd,
+                                    live_rect,
+                                    live_win,
+                                    virtual_screen_bounds(),
+                                    false,
+                                    extra_delay_ms,
+                                    decision_id,
+                                    attempt,
+                                    &mut rng,
+                                )
+                            };
+
+                            if attempt > 0 {
                                 let mut control = st.auto_discard.lock().await;
-                                let detail = if signal.delay_ms > 0 {
-                                    format!("POST 127.0.0.1:{port}/decision · 延迟 {}ms", signal.delay_ms)
-                                } else {
-                                    format!("POST 127.0.0.1:{port}/decision")
-                                };
-                                let records = control.push_record("posted", &signal, Some(detail));
+                                let records = control.push_record(
+                                    "retrying",
+                                    &current_sig,
+                                    Some(format!(
+                                        "未收到客户端发包，自动补点 ({attempt}/{MAX_CLICK_RETRIES})"
+                                    )),
+                                );
                                 let _ = app_h.emit("auto-play-context", records);
+                                tracing::info!(
+                                    "auto_discard retrying decision_id={decision_id} attempt={attempt}/{MAX_CLICK_RETRIES} at ({}, {})",
+                                    current_sig.x,
+                                    current_sig.y
+                                );
                             }
-                            Ok(Err(err)) => {
-                                tracing::warn!("auto_discard signal POST failed: {err}");
-                                let mut control = st.auto_discard.lock().await;
-                                let records = control.push_record("escalated", &signal, Some(err.clone()));
-                                let _ = app_h.emit("auto-play-context", records);
-                                if auto_on {
-                                    let _ = st.notify_bus.send(
-                                        crate::schema::Notification::error("决策信号推送失败")
-                                            .body(err)
-                                            .id("auto-post-error"),
-                                    );
+
+                            let mut sig_for_post = current_sig.clone();
+                            sig_for_post.ts_ms = chrono::Utc::now().timestamp_millis();
+                            let res = tokio::task::spawn_blocking(move || post_signal(port, &sig_for_post)).await;
+                            match res {
+                                Ok(Ok(())) => {
+                                    if attempt == 0 {
+                                        let mut control = st.auto_discard.lock().await;
+                                        let detail = if current_sig.delay_ms > 0 {
+                                            format!("已推送 · 延迟 {}ms，等待确认", current_sig.delay_ms)
+                                        } else {
+                                            "已推送，等待客户端确认".to_string()
+                                        };
+                                        let records = control.push_record("posted", &current_sig, Some(detail));
+                                        let _ = app_h.emit("auto-play-context", records);
+                                    }
+                                }
+                                Ok(Err(err)) => {
+                                    tracing::warn!("auto_discard signal POST failed: {err}");
+                                    let mut control = st.auto_discard.lock().await;
+                                    let records = control.push_record("escalated", &current_sig, Some(err.clone()));
+                                    let _ = app_h.emit("auto-play-context", records);
+                                    if auto_on {
+                                        let _ = st.notify_bus.send(
+                                            crate::schema::Notification::error("决策信号推送失败")
+                                                .body(err)
+                                                .id("auto-post-error"),
+                                        );
+                                    }
+                                    return;
+                                }
+                                Err(e) => {
+                                    tracing::warn!("auto_discard post task join error: {e}");
+                                    return;
                                 }
                             }
-                            Err(e) => {
-                                tracing::warn!("auto_discard post task join error: {e}");
+
+                            // Only run closed-loop retry verification when auto-play is actually active.
+                            if !auto_on {
+                                return;
+                            }
+
+                            let base_timeout_ms = if attempt == 0 {
+                                INITIAL_CONFIRM_TIMEOUT_MS
+                            } else {
+                                RETRY_CONFIRM_TIMEOUT_MS
+                            };
+                            let extra_two_step_ms = current_sig
+                                .next_click
+                                .as_ref()
+                                .map(|nc| nc.delay_ms.saturating_add(800))
+                                .unwrap_or(0);
+                            let wait_budget = Duration::from_millis(base_timeout_ms + extra_two_step_ms);
+
+                            match wait_for_click_confirmation(
+                                &st,
+                                generation,
+                                &expected_snapshot,
+                                start_client_seq,
+                                &client_notify,
+                                wait_budget,
+                            )
+                            .await
+                            {
+                                ConfirmOutcome::ClientAction(desc) => {
+                                    let elapsed_ms = verify_started.elapsed().as_millis();
+                                    let detail = if attempt == 0 {
+                                        format!("客户端已发包({desc}) · {elapsed_ms}ms")
+                                    } else {
+                                        format!("第{attempt}次补点成功 · 客户端已发包({desc}) · {elapsed_ms}ms")
+                                    };
+                                    let mut control = st.auto_discard.lock().await;
+                                    if let Some(records) = control.update_decision_status(decision_id, "confirmed", Some(detail)) {
+                                        let _ = app_h.emit("auto-play-context", records);
+                                    }
+                                    return;
+                                }
+                                ConfirmOutcome::StateAdvanced => {
+                                    let elapsed_ms = verify_started.elapsed().as_millis();
+                                    let detail = if attempt == 0 {
+                                        format!("牌局已推进 · {elapsed_ms}ms")
+                                    } else {
+                                        format!("第{attempt}次补点后牌局已推进 · {elapsed_ms}ms")
+                                    };
+                                    let mut control = st.auto_discard.lock().await;
+                                    if let Some(records) = control.update_decision_status(decision_id, "confirmed", Some(detail)) {
+                                        let _ = app_h.emit("auto-play-context", records);
+                                    }
+                                    return;
+                                }
+                                ConfirmOutcome::Aborted => return,
+                                ConfirmOutcome::TimedOut => {
+                                    if attempt == MAX_CLICK_RETRIES {
+                                        let mut control = st.auto_discard.lock().await;
+                                        if let Some(records) = control.update_decision_status(
+                                            decision_id,
+                                            "escalated",
+                                            Some(format!("补点 {MAX_CLICK_RETRIES} 次后仍未检测到客户端发包")),
+                                        ) {
+                                            let _ = app_h.emit("auto-play-context", records);
+                                        }
+                                        tracing::warn!(
+                                            "auto_discard decision_id={decision_id} unconfirmed after {MAX_CLICK_RETRIES} retries"
+                                        );
+                                    }
+                                }
                             }
                         }
                     });
@@ -1244,7 +1592,7 @@ mod tests {
         assert_eq!(discard_plan.target, "tile");
         assert_eq!(discard_plan.action, "discard");
         let mut rng = rand::rng();
-        let discard_sig = build_signal(&discard_plan, &game, 460792, rect, rect, Some((0, 0, 1920, 1080)), false, &mut rng);
+        let discard_sig = build_signal(&discard_plan, &game, 460792, rect, rect, Some((0, 0, 1920, 1080)), false, 0, 1, 0, &mut rng);
         assert_eq!(discard_sig.x, ((2.23125_f64 + 1.0 * 0.790625 + 0.246875) * 120.0).round() as i32);
         assert_eq!(discard_sig.y, (8.3625_f64 * 120.0).round() as i32);
         assert_eq!(discard_sig.game.round, "东1局");
@@ -1305,7 +1653,7 @@ mod tests {
         let rect = crate::overlay::GameRect { x: 100, y: 50, width: 1600, height: 900 };
         let sig_plan = plan_signal(&response, &game, None).unwrap();
         let mut rng = rand::rng();
-        let signal = build_signal(&sig_plan, &game, 460792, rect, rect, Some((0, 0, 1920, 1080)), false, &mut rng);
+        let signal = build_signal(&sig_plan, &game, 460792, rect, rect, Some((0, 0, 1920, 1080)), false, 0, 1, 0, &mut rng);
         post_signal(port, &signal).expect("HTTP POST should succeed");
 
         let raw = server.join().unwrap();
@@ -1325,7 +1673,7 @@ mod tests {
         let mut control = Control::default();
         let mut rng = rand::rng();
         for i in 1..=5 {
-            let mut sig = build_signal(&sig_plan, &game, 460792, rect, rect, Some((0, 0, 1920, 1080)), false, &mut rng);
+            let mut sig = build_signal(&sig_plan, &game, 460792, rect, rect, Some((0, 0, 1920, 1080)), false, 0, i as u64, 0, &mut rng);
             sig.summary = format!("第{i}巡切牌");
             let status = if i == 5 { "escalated" } else { "posted" };
             let detail = (i == 5).then(|| "工具返回 false".to_string());
@@ -1335,6 +1683,13 @@ mod tests {
         assert_eq!(recs.len(), 3);
         assert_eq!(recs[0].summary, "第3巡切牌");
         assert_eq!(recs[2].status, "escalated");
+
+        // Updating an existing decision_id updates in-place instead of consuming another slot.
+        let updated = control.update_decision_status(4, "confirmed", Some("客户端已发包".into())).unwrap();
+        assert_eq!(updated.len(), 3);
+        assert_eq!(updated[1].status, "confirmed");
+        // Confirmed status is sticky and cannot be downgraded by a late dispatched update.
+        assert!(control.update_decision_status(4, "dispatched", Some("late".into())).is_none());
     }
 
     #[test]
@@ -1354,16 +1709,16 @@ mod tests {
                 let (dx, dy) = sample_human_canvas_offset(class, &mut rng);
                 match class {
                     ClickClass::Tsumogiri | ClickClass::Tedashi => {
-                        assert!((-0.28..=0.26).contains(&dx), "tile dx out of hitbox: {dx}");
-                        assert!((-0.50..=0.14).contains(&dy), "tile dy out of hitbox: {dy}");
+                        assert!((-0.18..=0.18).contains(&dx), "tile dx out of hitbox: {dx}");
+                        assert!((-0.28..=0.12).contains(&dy), "tile dy out of hitbox: {dy}");
                     }
                     ClickClass::Button => {
-                        assert!((-0.50..=0.55).contains(&dx), "button dx out of hitbox: {dx}");
-                        assert!((-0.32..=0.20).contains(&dy), "button dy out of hitbox: {dy}");
+                        assert!((-0.38..=0.42).contains(&dx), "button dx out of hitbox: {dx}");
+                        assert!((-0.22..=0.16).contains(&dy), "button dy out of hitbox: {dy}");
                     }
                     ClickClass::Candidate => {
-                        assert!((-0.30..=0.30).contains(&dx), "candidate dx out of hitbox: {dx}");
-                        assert!((-0.20..=0.20).contains(&dy), "candidate dy out of hitbox: {dy}");
+                        assert!((-0.24..=0.24).contains(&dx), "candidate dx out of hitbox: {dx}");
+                        assert!((-0.18..=0.18).contains(&dy), "candidate dy out of hitbox: {dy}");
                     }
                 }
             }
@@ -1376,13 +1731,20 @@ mod tests {
         let rect = crate::overlay::GameRect { x: 0, y: 0, width: 1920, height: 1080 };
         let plan = plan_signal(&response, &game, None).unwrap();
         assert_eq!(plan.click_class, ClickClass::Tsumogiri);
-        let sig = build_signal(&plan, &game, 460792, rect, rect, Some((0, 0, 1920, 1080)), true, &mut rng);
-        assert!(sig.delay_ms >= 250);
+        let sig = build_signal(&plan, &game, 460792, rect, rect, Some((0, 0, 1920, 1080)), true, 500, 10, 0, &mut rng);
+        assert!(sig.delay_ms >= 750);
         assert_eq!(sig.click_class, "tsumogiri");
         // Jittered screen coordinates must remain consistent with jittered canvas_x/y.
         let (expected_sx, expected_sy) = screen_point(rect, (sig.canvas_x, sig.canvas_y));
         assert_eq!(sig.x, expected_sx.round() as i32);
         assert_eq!(sig.y, expected_sy.round() as i32);
+
+        // Retry signal aims dead-center with zero pre-POST delay.
+        let retry_sig = build_signal(&plan, &game, 460792, rect, rect, Some((0, 0, 1920, 1080)), true, 500, 10, 1, &mut rng);
+        assert_eq!(retry_sig.delay_ms, 0);
+        assert_eq!(retry_sig.jitter_canvas_x, 0.0);
+        assert_eq!(retry_sig.jitter_canvas_y, 0.0);
+        assert_eq!(retry_sig.retry_attempt, 1);
     }
 
     #[test]
