@@ -1,0 +1,156 @@
+{
+  "models": {
+    "policy_init": "../models/policy/rl_it240_20261124.pt",
+    "reference": "../models/policy/rl_it240_20261124.pt",
+    "vg": "../models/value/vg_v2_20261015.pt",
+    "vh": "../models/value/vh_v2_20261016.pt",
+    "grp": "../models/grp/grp_v1_20261013.pt"
+  },
+  "league": {
+    "opponents": [],
+    "snapshot_weight": 0.25,
+    "self_weight": 0.25,
+    "keep_snapshots": 4,
+    "snapshot_temperature": 0.0,
+    "snapshot_epsilon": 0.0,
+    "self_temperature": 1.0,
+    "self_epsilon": 0.0,
+    "max_cached": 6,
+    "stratified": true,
+    "shared_greedy": true
+  },
+  "rollout": {
+    "seeds_per_iter": 125,
+    "opponents_per_iter": 1,
+    "temperature": 1.0,
+    "seed_base": 900000000,
+    "encode_threads": 6,
+    "play_threads": 2,
+    "play_devices": [],
+    "self_play_seats": 4
+  },
+  "ppo": {
+    "advantage": "gae",
+    "gae_lambda": 0.8,
+    "critic": "vg",
+    "normalize": true,
+    "clip": 0.2,
+    "kl_coef": 0.0,
+    "ent_coef": 0.0,
+    "epochs": 2,
+    "minibatch": 512,
+    "lr": 1e-05,
+    "weight_decay": 0.0,
+    "grad_clip": 1.0,
+    "chunk": 128,
+    "second_device": "none",
+    "ema_decay": 0.0,
+    "accum": 16,
+    "noise_scale": false,
+    "split_noise": false,
+    "split_max_rows": 8192,
+    "defer_gradient_sync": true,
+    "input_cache": true,
+    "input_cache_reserve_gb": 6.0
+  },
+  "schedule": {
+    "iterations": 100,
+    "snapshot_every": 10,
+    "eval_every": 1000000,
+    "eval_seeds": 1000,
+    "eval_block": 25,
+    "eval_seed_start": 1000000,
+    "keep_logs": false,
+    "min_ram_gb": 12,
+    "memory_every": 10,
+    "hang_exit_minutes": 90
+  },
+  "branch": {
+    "enabled": true,
+    "result_only": true,
+    "adv_scale": 0.1,
+    "control_fraction": 0.05,
+    "explore_fraction": 0.05,
+    "max_positions": 16384,
+    "p_min": 0.05,
+    "max_cands": null,
+    "k": 8,
+    "budget_jobs": 327680,
+    "max_seconds": 3000,
+    "threads_per_device": 4,
+    "jobs_per_call": 1024,
+    "weight": 1.0,
+    "gae_on_uncertain": false,
+    "gae_weight_on_rolled": 0.0,
+    "weighting": "1-p",
+    "stakes_turn": 12,
+    "stakes_shanten": 1,
+    "stakes_boost": 8.0,
+    "time_frac": 0.0,
+    "seed": 20261224,
+    "process_per_device": true,
+    "process_rayon_threads": 6,
+    "process_graph_max_batch": 256,
+    "group_by_opponent": true,
+    "fp32_guard_margin": 0.0,
+    "process_device_weights": [
+      1.0
+    ],
+    "record_ranks": true
+  },
+  "critic": {
+    "refresh": false,
+    "device": "cuda:0",
+    "lr": 3e-05,
+    "weight_decay": 0.05,
+    "betas": [
+      0.9,
+      0.98
+    ],
+    "grad_clip": 1.0,
+    "lam": 0.8,
+    "ema_decay": 0.999,
+    "batch": 448,
+    "human_dir": "runs/human_replay",
+    "human_fraction": 0.25,
+    "selfplay_fraction": 0.35,
+    "pool_shards": 4,
+    "human_max_shards": 0,
+    "td_weights": {
+      "utility": 1.0,
+      "q": 1.0,
+      "outcome": 0.1
+    },
+    "sv_weights": {
+      "utility": 1.0,
+      "q": 1.0,
+      "belief": 0.5,
+      "outcome": 0.1
+    }
+  },
+  "seed": 20261224,
+  "utility": [
+    0.7598468303169561,
+    0.4052516428357099,
+    0.05065645535446374,
+    -1.2157549285071299
+  ],
+  "pool": {
+    "enabled": true,
+    "own": "S3",
+    "points": [
+      "S3",
+      "J3",
+      "AVG",
+      "J3R",
+      "S3R"
+    ],
+    "init": {
+      "S3": "../models/policy/rl_it240_20261124.pt",
+      "J3": "runs/init/L+1.pt",
+      "AVG": "../models/policy/rl_it240_20261124.pt",
+      "J3R": "runs/init/L-1.pt",
+      "S3R": "runs/init/L-2.pt"
+    }
+  }
+}

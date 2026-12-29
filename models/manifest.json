@@ -1,0 +1,123 @@
+{
+  "schema_version": 1,
+  "default_repo_id": "Uppermachine/DannyMaque-models",
+  "groups": {
+    "v2.1": "Latest 5-rule merged league round-150 policies (pool_r150), self-view critic vh_v3, and Global Rank Prior grp_v1 (7 files)."
+  },
+  "group_aliases": {
+    "latest": "v2.1"
+  },
+  "files": [
+    {
+      "id": "pool_r150_avg",
+      "group": "v2.1",
+      "hf_path": "v2.1/AVG.pt",
+      "local_path": "models/policy/pool_r150_20261227/AVG.pt",
+      "size_bytes": 56998770,
+      "sha256": "be162f26ca5a428bad2e452bbd5d4e843237ec711f05017992bc09d6223cca31",
+      "description": "Multi-rule pool round 150 — balanced linear rank scoring, #1 average rank 2.4875 (AVG; software alias: Danny_Balanced_2.1.pt)"
+    },
+    {
+      "id": "pool_r150_j3",
+      "group": "v2.1",
+      "hf_path": "v2.1/J3.pt",
+      "local_path": "models/policy/pool_r150_20261227/J3.pt",
+      "size_bytes": 56998770,
+      "sha256": "e035984192959555dd52d0f91f9aa099f9631290c50f1df01270ea7c5e02d9ce",
+      "description": "Multi-rule pool round 150 — steady scoring (95/45/-5/-135, J3; software alias: Danny_Cautious_2.1.pt)"
+    },
+    {
+      "id": "pool_r150_j3r",
+      "group": "v2.1",
+      "hf_path": "v2.1/J3R.pt",
+      "local_path": "models/policy/pool_r150_20261227/J3R.pt",
+      "size_bytes": 56998770,
+      "sha256": "badae896a900d9bfc18ad36a25f65437b977e4ef4cc3070b9946062ee820c38b",
+      "description": "Multi-rule pool round 150 — forward scoring (135/5/-45/-95, J3R; software alias: Danny_Active_2.1.pt)"
+    },
+    {
+      "id": "pool_r150_s3",
+      "group": "v2.1",
+      "hf_path": "v2.1/S3.pt",
+      "local_path": "models/policy/pool_r150_20261227/S3.pt",
+      "size_bytes": 56998770,
+      "sha256": "2daf58e33e57262cc0ee47bc9d80e3cbda3592905dc605cc0ce15aa3f3167e06",
+      "description": "Multi-rule pool round 150 — avoid-4th scoring (135/65/-5/-255, S3), #1 under Saint-3 (-12.11 pt/game; software alias: Danny_Defensive_2.1.pt)"
+    },
+    {
+      "id": "pool_r150_s3r",
+      "group": "v2.1",
+      "hf_path": "v2.1/S3R.pt",
+      "local_path": "models/policy/pool_r150_20261227/S3R.pt",
+      "size_bytes": 56998770,
+      "sha256": "68db73e6969eee6dd63e1e6499f0e9aa6ed63515f28291e0e8a25a189bd92daf",
+      "description": "Multi-rule pool round 150 — chase-1st scoring (255/5/-65/-135, S3R; software alias: Danny_Aggressive_2.1.pt)"
+    },
+    {
+      "id": "vh_v3",
+      "group": "v2.1",
+      "hf_path": "v2.1/vh_v3_20261226.pt",
+      "local_path": "models/value/vh_v3_20261226.pt",
+      "size_bytes": 92610754,
+      "sha256": "63f1ad3f950c779f31f210b083465e11902514aafcaef714e03443e7f036fefe",
+      "description": "Self-view value critic V_h v3 — simulated rollout + continuation + human fine-tuning (23.1M params; software alias: Danny_Situation_3.0.pt)",
+      "card_path": "models/value/vh_v3_20261226.json",
+      "hf_card_path": "v2.1/vh_v3_20261226.json"
+    },
+    {
+      "id": "grp_v1",
+      "group": "v2.1",
+      "hf_path": "v2.1/grp_v1_20261013.pt",
+      "local_path": "models/grp/grp_v1_20261013.pt",
+      "size_bytes": 2461029,
+      "sha256": "81efc121f68f0c2e2ba44bc00e1b34c50f605ce9e6d378d5dec5343c126f662a",
+      "description": "Global Rank Prior (GRP) v1 — 24-permutation hanchan rank predictor, required companion prior for vh_v3 & software (612,888 params; software alias: Danny_Rank_1.0.pt)",
+      "card_path": "models/grp/grp_v1_20261013.json",
+      "hf_card_path": "v2.1/grp_v1_20261013.json"
+    }
+  ],
+  "external_baselines": [
+    {
+      "id": "mortal_582500",
+      "alias": "M-DQN",
+      "local_path": "models/baselines/mortal_community/mortal_582500.pth",
+      "architecture": "Mortal v4 (192 channels x 40 blocks)",
+      "size_bytes": 130786031,
+      "sha256": "738e0d6e3c0ce9671629554ad39abd147d2ffbac676e80b194c83f2acc0fea20",
+      "source_url": "https://huggingface.co/Yuchen1457/mortal-582500",
+      "license": "AGPL-3.0-or-later",
+      "redistributed": false
+    },
+    {
+      "id": "mortal_s42",
+      "alias": "Mortal-S42",
+      "local_path": "models/baselines/mortal_s42/s42-inference.pth",
+      "architecture": "Mortal v4 (192 channels x 40 blocks, offline CQL)",
+      "size_bytes": 43670035,
+      "sha256": "e5f6955b6f19007fd65315e53291b36994493046bc118b991b959e9dc596d660",
+      "source_url": "https://huggingface.co/haor/Mortal-S42",
+      "license": "Apache-2.0 (weights)",
+      "redistributed": false
+    },
+    {
+      "id": "mortal_local",
+      "alias": "M-Deep",
+      "local_path": "models/baselines/m_deep/model_bestpoint_danny.pth",
+      "architecture": "Mortal v4 (256 channels x 54 blocks; community model_v4_20240308_best_min.pth)",
+      "sha256": "0a88ddad649804d085491b5397d895f596b0e55f30632c549ea145bb44786563",
+      "source_url": "https://huggingface.co/haor/Mortal-S42 (referenced by SHA-256 in community benchmark table)",
+      "license": "AGPL-3.0-or-later",
+      "redistributed": false
+    },
+    {
+      "id": "mortal_298k",
+      "alias": "Mortal-298k",
+      "local_path": "models/baselines/mortal_298k/mortal_298k.pth",
+      "architecture": "Mortal v4 (192 channels x 40 blocks)",
+      "sha256_prefix": "bfb3a6c072aa0bfd",
+      "source_url": "https://huggingface.co/VoidShine/mortal-298k",
+      "license": "AGPL-3.0-or-later",
+      "redistributed": false
+    }
+  ]
+}

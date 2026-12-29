@@ -1,0 +1,17 @@
+{
+  "_comment": "GRP 主线：因果 Transformer，约 0.6M 参数。批量、学习率、预热、精度由 mjgrp/autotune.py 按硬件自动决定。",
+  "model": {
+    "arch": "transformer",
+    "d_model": 128,
+    "n_layers": 3,
+    "n_heads": 4,
+    "dropout": 0.1,
+    "max_len": 64
+  },
+  "train": {
+    "epochs": 40,
+    "weight_decay": 0.05,
+    "utility_weight": 1.0,
+    "patience": 6
+  }
+}

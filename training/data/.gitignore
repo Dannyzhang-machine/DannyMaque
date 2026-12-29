@@ -1,0 +1,6 @@
+__pycache__/
+.pytest_cache/
+pretrain_data/raw/
+pretrain_data/processed/
+*.part
+*.egg-info/

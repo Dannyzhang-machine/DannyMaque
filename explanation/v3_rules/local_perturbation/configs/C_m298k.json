@@ -1,0 +1,7 @@
+{
+  "engines": {
+    "it240": "policy:models/policy/it240.pt",
+    "m298k": "mortal:models/baselines/mortal_298k/mortal_298k.pth"
+  },
+  "tables": {"m298k": ["it240", "m298k", "m298k", "m298k"]}
+}

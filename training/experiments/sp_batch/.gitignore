@@ -1,0 +1,7 @@
+/engine/
+/logs/
+*.so
+*.dll
+*.pyd
+*.tmp
+__pycache__/

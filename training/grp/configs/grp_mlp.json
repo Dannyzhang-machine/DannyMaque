@@ -1,0 +1,15 @@
+{
+  "_comment": "对照：只看当前这一局边界的 MLP（无历史），用于检验历史信息是否有用。",
+  "model": {
+    "arch": "mlp",
+    "d_model": 128,
+    "n_layers": 3,
+    "dropout": 0.1
+  },
+  "train": {
+    "epochs": 40,
+    "weight_decay": 0.05,
+    "utility_weight": 1.0,
+    "patience": 6
+  }
+}

@@ -1,0 +1,604 @@
+--- a/grp/mjgrp/model.py
++++ b/grp/mjgrp/model.py
+@@ -25,7 +25,19 @@
+ from torch import nn
+ 
+ PERMUTATIONS = list(itertools.permutations(range(4)))  # 每项：座位 0..3 的名次
+-UTILITY_BY_RANK = (1.0, 1.0 / 3.0, -1.0 / 3.0, -1.0)  # u = (3, 1, -1, -3) / 3
++SAINT3_RANK_PT = (135, 65, -5, -255)
++PT_SCALE = 255.0
++UTILITY_BY_RANK = tuple(p / PT_SCALE for p in SAINT3_RANK_PT)
++
++
++def score_component(points):
++    """Rounded score component in ladder points; supports integer arrays and scalars."""
++    return -((25000 - points) // 1000)
++
++
++def complete_pt(rank, score):
++    return SAINT3_RANK_PT[int(rank)] + score_component(int(score))
++  # u = (3, 1, -1, -3) / 3
+ NUM_ROUND_IDX = 16  # 东南西北 × 1–4 局
+ N_CONT_FEATURES = 33
+ 
+@@ -181,6 +193,7 @@
+             self.blocks = nn.ModuleList(MLPBlock(cfg, hidden) for _ in range(cfg.n_layers))
+         self.out_norm = nn.RMSNorm(d)
+         self.head = nn.Linear(d, 24)
++        self.score_head = nn.Linear(d, 4)
+         self.register_buffer("temperature", torch.ones(()))  # 校准温度，训练时不使用
+         self.register_buffer("perm_utility", PERM_UTILITY.clone(), persistent=False)
+         self.register_buffer("rank_onehot", RANK_ONEHOT.clone(), persistent=False)
+@@ -202,7 +215,7 @@
+         nn.init.zeros_(self.head.weight)  # 初始输出为均匀分布（NLL = ln 24）
+         nn.init.zeros_(self.head.bias)
+ 
+-    def forward(self, x: torch.Tensor, platform: torch.Tensor) -> torch.Tensor:
++    def forward(self, x: torch.Tensor, platform: torch.Tensor, with_score=False):
+         """x: [B, T, 7] 整数边界；platform: [B]（0 天凤，1 雀魂）→ logits [B, T, 24]。"""
+         if x.shape[1] > self.cfg.max_len:
+             raise ValueError(f"局数 {x.shape[1]} 超过 max_len={self.cfg.max_len}")
+@@ -212,7 +225,14 @@
+         h = self.in_norm(h)
+         for block in self.blocks:
+             h = block(h)
+-        return self.head(self.out_norm(h))
++        h = self.out_norm(h)
++        logits = self.head(h)
++        if with_score:
++            # Boundary scores are stored in hundreds. The residual predicts the
++            # future change from this public score to the rounded terminal score.
++            current = (x[..., 3:7].float() - 250.0) / 10.0
++            return logits, (current + 20.0 * self.score_head(h).float()) / PT_SCALE
++        return logits
+ 
+     # ---- 由排列分布得到的派生量（均用 FP32 计算） ----
+     def calibrated_log_probs(self, logits: torch.Tensor) -> torch.Tensor:
+--- a/grp/mjgrp/dataset.py
++++ b/grp/mjgrp/dataset.py
+@@ -36,6 +36,8 @@
+         self.lengths = (offsets[1:] - offsets[:-1]).to(self.device)
+         self.platform = torch.from_numpy(arrays["platform"].astype(np.int64)).to(self.device)
+         self.rank = torch.from_numpy(arrays["rank"].astype(np.int64)).to(self.device)
++        from .model import score_component, PT_SCALE
++        self.final_score_u = torch.from_numpy(score_component(arrays["final_scores"].astype(np.int32))).to(device=device, dtype=torch.float32) / PT_SCALE
+         self.target = ranks_to_perm_index(self.rank)
+         self.split = torch.from_numpy(arrays["split"].astype(np.int64)).to(self.device)
+         self.date = arrays["date"]
+--- a/grp/mjgrp/train.py
++++ b/grp/mjgrp/train.py
+@@ -225,10 +225,14 @@
+         running = torch.zeros(3, device=device)
+         t0 = time.time()
+         for i in range(steps_per_epoch):
+-            x, platform, target, lengths = data.batch(order[i * tcfg["batch_games"]:(i + 1) * tcfg["batch_games"]])
++            idx = order[i * tcfg["batch_games"]:(i + 1) * tcfg["batch_games"]]
++            x, platform, target, lengths = data.batch(idx)
+             with torch.autocast(device.type, dtype=autocast_dtype, enabled=autocast_dtype is not None):
+-                logits = ddp_model(x, platform)
++                logits, score = ddp_model(x, platform, with_score=True)
+             loss, stats = grp_loss(logits, target, lengths, model.perm_utility, tcfg["utility_weight"])
++            valid_steps = torch.arange(x.shape[1], device=device)[None, :] < lengths[:, None]
++            score_err = (score - data.final_score_u[idx, None]).square().mean(-1)
++            loss = loss + ((score_err * valid_steps).sum(-1) / lengths).mean()
+             optimizer.zero_grad(set_to_none=True)
+             loss.backward()
+             torch.nn.utils.clip_grad_norm_(model.parameters(), tcfg["grad_clip"])
+--- a/grp/mjgrp/evaluate.py
++++ b/grp/mjgrp/evaluate.py
+@@ -38,13 +38,13 @@
+         self.device = device
+         self.n_bins = n_bins
+         z = lambda *shape: torch.zeros(*shape, dtype=torch.float64, device=device)  # noqa: E731
+-        self.scalars = z(9)  # w_nll, w_mse, games, pos_nll, pos_count, rank_nll, brier, pos_mse, top_correct
++        self.scalars = z(10)  # w_nll, w_mse, games, pos_nll, pos_count, rank_nll, brier, pos_mse, top_correct
+         self.bins = z(3, n_bins)  # sum_conf, sum_hit, count
+         self.round_groups = z(2, len(ROUND_GROUPS))
+         self.platforms = z(2, 2)
+ 
+     @torch.no_grad()
+-    def update(self, log_probs, target, lengths, x, platform, perm_utility, rank_onehot):
++    def update(self, log_probs, target, lengths, x, platform, perm_utility, rank_onehot, score, true_score):
+         B, T, _ = log_probs.shape
+         mask = torch.arange(T, device=log_probs.device)[None, :] < lengths[:, None]
+         maskf = mask.double()
+@@ -52,8 +52,8 @@
+         lp = log_probs.double()
+         nll = -lp.gather(-1, target[:, None, None].expand(B, T, 1)).squeeze(-1)
+         probs = lp.exp()
+-        pred_u = probs @ perm_utility.double()
+-        true_u = perm_utility.double()[target][:, None, :]
++        pred_u = probs @ perm_utility.double() + score.double()
++        true_u = perm_utility.double()[target][:, None, :] + true_score[:, None, :]
+         mse = (pred_u - true_u).pow(2).mean(-1)
+         rank_p = torch.einsum("btk,ksr->btsr", probs, rank_onehot.double())  # [B,T,4,4]
+         true_rank = rank_onehot.double()[target][:, None]  # [B,1,4,4]
+@@ -63,7 +63,7 @@
+         self.scalars += torch.stack([
+             (weight * nll).sum(), (weight * mse).sum(), torch.tensor(float(B), dtype=torch.float64, device=self.device),
+             (maskf * nll).sum(), maskf.sum(), (maskf * rank_nll).sum(), (maskf * brier).sum(), (maskf * mse).sum(),
+-            (maskf * top).sum()])
++            (maskf * top).sum(), true_u.square().mean(-1).sum()])
+         conf = rank_p[mask].flatten()
+         hit = true_rank.expand_as(rank_p)[mask].flatten()
+         bucket = (conf * self.n_bins).long().clamp(max=self.n_bins - 1)
+@@ -95,7 +95,7 @@
+             "perm_nll": s[0] / games, "utility_mse": s[1] / games, "games": int(s[2]), "boundaries": int(s[4]),
+             "perm_nll_pos": s[3] / positions, "rank_nll": s[5] / positions, "rank_brier": s[6] / positions,
+             "utility_mse_pos": s[7] / positions, "perm_top1_acc": s[8] / positions, "rank_ece": ece,
+-            "baseline_uniform_perm_nll": math.log(24), "baseline_zero_utility_mse": UTILITY_ZERO_BASELINE,
++            "baseline_uniform_perm_nll": math.log(24), "baseline_zero_utility_mse": s[9] / games,
+             "by_round": {name: (float(self.round_groups[0, g] / self.round_groups[1, g]) if self.round_groups[1, g] > 0 else None)
+                          for g, (name, _, _) in enumerate(ROUND_GROUPS)},
+             "by_platform": {name: (float(self.platforms[0, p] / self.platforms[1, p]) if self.platforms[1, p] > 0 else None)
+@@ -122,9 +122,9 @@
+         idx = game_idx[start:start + batch_games]
+         x, platform, target, lengths = data.batch(idx)
+         with torch.autocast(data.device.type, dtype=autocast_dtype, enabled=autocast_dtype is not None):
+-            logits = model(x, platform)
++            logits, score = model(x, platform, with_score=True)
+         log_probs = core.calibrated_log_probs(logits) if calibrated else F.log_softmax(logits.float(), -1)
+-        acc.update(log_probs, target, lengths, x, platform, core.perm_utility, core.rank_onehot)
++        acc.update(log_probs, target, lengths, x, platform, core.perm_utility, core.rank_onehot, score, data.final_score_u[idx])
+     model.train(was_training)
+     return acc
+ 
+@@ -180,12 +180,13 @@
+     rows = []
+     for name, round_idx, honba, kyotaku, scores in BOUNDARY_CASES:
+         x = torch.tensor([[[round_idx, honba, kyotaku] + [s // 100 for s in scores]]], dtype=torch.int16, device=device)
+-        log_probs = core.calibrated_log_probs(model(x, torch.tensor([platform], device=device)))[0, 0]
++        logits, score = model(x, torch.tensor([platform], device=device), with_score=True)
++        log_probs = core.calibrated_log_probs(logits)[0, 0]
+         rank_p = core.rank_probs(log_probs)
+         rows.append({
+             "case": name, "scores": scores, "round_idx": round_idx, "honba": honba, "kyotaku": kyotaku,
+             "rank_probs": [[round(float(p), 4) for p in seat] for seat in rank_p],
+-            "expected_utility": [round(float(u), 4) for u in core.expected_utility(log_probs)],
++            "expected_utility": [round(float(u), 4) for u in (core.expected_utility(log_probs) + score[0, 0])],
+         })
+     return rows
+ 
+--- a/value/mjvalue/preprocess.py
++++ b/value/mjvalue/preprocess.py
+@@ -116,7 +116,7 @@
+ 
+ 
+ @torch.no_grad()
+-def compute_phi(grp_npz: Path, grp_model: Path, device: torch.device, batch_games: int = 8192, return_all: bool = False):
++def compute_phi(grp_npz: Path, grp_model: Path, device: torch.device, batch_games: int = 1024, return_all: bool = False):
+     """冻结 GRP 在每个局边界上的输出（已温度校准，绝对座位）。
+ 
+     返回 (phi [边界数, 4] 期望效用, eval_rows [m], eval_logp [m, 24] f16, 温度)。
+@@ -137,8 +137,9 @@
+     for start in range(0, data.num_games, batch_games):
+         idx = order[start:start + batch_games]
+         x, platform, _, lengths = data.batch(idx)
+-        log_probs = model.calibrated_log_probs(model(x, platform))
+-        util = model.expected_utility(log_probs)  # [B, T, 4]
++        logits, score = model(x, platform, with_score=True)
++        log_probs = model.calibrated_log_probs(logits)
++        util = model.expected_utility(log_probs) + score  # [B, T, 4]
+         T = util.shape[1]
+         mask = torch.arange(T, device=device)[None, :] < lengths[:, None]
+         rows = (data.offsets[idx][:, None] + torch.arange(T, device=device)[None, :])[mask]
+--- a/value/mjvalue/data.py
++++ b/value/mjvalue/data.py
+@@ -30,7 +30,8 @@
+ from mjgrp.model import PERM_UTILITY, ranks_to_perm_index  # noqa: E402
+ 
+ SPLIT_NAMES = ("train", "valid_select", "valid_calib", "test")
+-UTILITY_BY_RANK = torch.tensor([1.0, 1.0 / 3.0, -1.0 / 3.0, -1.0])
++from mjgrp.model import UTILITY_BY_RANK as RANK_U, score_component, PT_SCALE
++UTILITY_BY_RANK = torch.tensor(RANK_U)
+ 
+ 
+ def _relative_perm_table() -> np.ndarray:
+@@ -94,7 +95,7 @@
+ 
+     @classmethod
+     def from_games(cls, boundaries: list[np.ndarray], rank: np.ndarray, final_scores: np.ndarray,
+-                   grp_logp: list[np.ndarray], device: torch.device, platform: int = 0) -> "LabelTable":
++                   grp_logp: list[np.ndarray], device: torch.device, platform: int = 1, *, score_predictions) -> "LabelTable":
+         """不经过预处理文件，直接由若干场牌局构造（自对弈牌谱用）。game_ref 为列表下标。
+ 
+         boundaries[g] [局数, 7]（mjgrp 格式）、rank [G, 4]、final_scores [G, 4]、
+@@ -114,7 +115,7 @@
+         self.platform = torch.full((len(boundaries),), platform, dtype=torch.long, device=device)
+         self.perm_utility = PERM_UTILITY.to(device)
+         self.utility_by_rank = UTILITY_BY_RANK.to(device)
+-        self.phi = logp.exp() @ self.perm_utility
++        self.phi = logp.exp() @ self.perm_utility + torch.as_tensor(np.concatenate(score_predictions), device=device)
+         self.grp_pos = torch.full((len(bnd),), -1, dtype=torch.long, device=device)  # 没有“评估用 GRP 基线”
+         self.grp_logp = None
+         self.rel_perm = torch.from_numpy(_relative_perm_table()).to(device)
+@@ -136,7 +137,7 @@
+         nxt = torch.clamp(row + 1, max=self.phi.shape[0] - 1)
+         rank_rel = self.rank[g].gather(1, rel)
+         perm = ranks_to_perm_index(rank_rel)
+-        u_true_rel = self.perm_utility[perm]  # [B, 4]
++        u_true_rel = self.perm_utility[perm] + score_component(self.final_scores[g].gather(1, rel)) / PT_SCALE  # [B, 4]
+         phi_now = self.phi[row].gather(1, rel)
+         phi_next = torch.where(last[:, None], u_true_rel, self.phi[nxt].gather(1, rel))
+         score_now = self.scores[row].gather(1, rel)
+@@ -145,6 +146,7 @@
+         b["u_true"] = u_true_rel[:, 0]
+         b["phi_now"] = phi_now
+         b["dphi"] = phi_next - phi_now
++        b["u_end"] = phi_next[:, 0]
+         b["dscore"] = (score_next - score_now).float() / 10000.0
+         gp = self.grp_pos[row]
+         if bool((gp >= 0).all()):
+--- a/value/mjvalue/model.py
++++ b/value/mjvalue/model.py
+@@ -235,11 +235,11 @@
+             self.ev_to_tile = nn.Linear(e, c)
+             self.ev_to_global = nn.Linear(e, h)
+         self.shared = nn.Sequential(nn.RMSNorm(h), nn.Linear(h, h), nn.SiLU(), nn.Dropout(cfg.dropout))
+-        self.v_head = nn.Linear(h, 24 + 4 + N_OUTCOMES + 4)
++        self.v_head = nn.Linear(h, 24 + 4 + N_OUTCOMES + 4 + 1)
+         self.act_emb = nn.Embedding(N_Q_ACTIONS, h)
+         self.act_tile_proj = nn.Linear(c, h)
+         self.q_mlp = nn.Sequential(nn.RMSNorm(h), nn.Linear(h, h), nn.SiLU(), nn.Dropout(cfg.dropout))
+-        self.q_head = nn.Linear(h, 24 + 1 + 1)
++        self.q_head = nn.Linear(h, 24 + 1 + 1 + 1)
+         if cfg.belief_head:
+             self.belief_tile = nn.Sequential(nn.Conv1d(c, c, 1), nn.SiLU(), nn.Conv1d(c, 3 * (N_COUNT + 1), 1))
+             self.belief_tenpai = nn.Linear(h, 3)
+@@ -326,7 +326,8 @@
+             v_logits = v_logits.float() + grp_start
+             q_logits = q_logits.float() + grp_start
+         out = {"v_logits": v_logits, "v_dphi": v[:, 24:28], "v_outcome": v[:, 28:28 + N_OUTCOMES],
+-               "v_dscore": v[:, 28 + N_OUTCOMES:], "q_logits": q_logits, "q_dealin": q[:, 24], "q_dphi": q[:, 25]}
++               "v_score": v[:, -1].float(), "q_score": q[:, -1].float(),
++               "v_dscore": v[:, 28 + N_OUTCOMES:-1], "q_logits": q_logits, "q_dealin": q[:, 24], "q_dphi": q[:, 25]}
+         if self.cfg.belief_head:
+             bt = self.belief_tile(tiles).view(tiles.shape[0], 3, N_COUNT + 1, N_TILES)
+             out["belief_count"] = bt[:, :, :N_COUNT].transpose(2, 3)  # [B, 3 家, 34, 5]
+--- a/value/mjvalue/td.py
++++ b/value/mjvalue/td.py
+@@ -67,11 +67,11 @@
+     """返回 (loss, 统计)；统计为批内求和：[V 交叉熵, V KL, Q 交叉熵, V 效用 MSE, 结果 NLL, 样本数]。"""
+     v_lp = F.log_softmax(out["v_logits"].float(), -1)
+     q_lp = F.log_softmax(out["q_logits"].float(), -1)
+-    u_y = y @ perm_utility_self
++    u_y = y @ perm_utility_self + b["score_td"]
+     v_ce = -(y * v_lp).sum(-1)
+     q_ce = -(y * q_lp).sum(-1)
+-    v_mse = (v_lp.exp() @ perm_utility_self - u_y).pow(2)
+-    q_mse = (q_lp.exp() @ perm_utility_self - u_y).pow(2)
++    v_mse = (v_lp.exp() @ perm_utility_self + out["v_score"] - u_y).pow(2) + (out["v_score"] - b["score_td"]).square()
++    q_mse = (q_lp.exp() @ perm_utility_self + out["q_score"] - u_y).pow(2) + (out["q_score"] - b["score_td"]).square()
+     outcome = F.cross_entropy(out["v_outcome"].float(), b["outcome"], reduction="none")
+     n = y.shape[0]
+     loss = (v_ce + w["utility"] * v_mse + w["q"] * (q_ce + w["utility"] * q_mse) + w["outcome"] * outcome).sum() / n
+@@ -117,8 +117,11 @@
+         h = -(z * z.clamp_min(1e-12).log()).sum(-1)
+         ce_v, ce_q, ce_g = -(z * lp_v).sum(-1), -(z * lp_q).sum(-1), -(z * lp_g).sum(-1)
+         perm = b["perm"]
+-        u_z = z @ perm_utility_self
++        u_z = b["u_end"]
+         u_v, u_q, u_g = lp_v.exp() @ perm_utility_self, lp_q.exp() @ perm_utility_self, lp_g.exp() @ perm_utility_self
++        u_v = u_v + out["v_score"]
++        u_q = u_q + out["q_score"]
++        u_g = b["phi_now"][:, 0]
+         self._add("n", z.shape[0])
+         self._add("end_ce_v", ce_v.double().sum())
+         self._add("end_ce_q", ce_q.double().sum())
+--- a/value/mjvalue/train_vg.py
++++ b/value/mjvalue/train_vg.py
+@@ -248,7 +248,10 @@
+         wait += time.perf_counter() - t_wait
+         out = forward_td(ddp_model, b, autocast_dtype)
+         with torch.no_grad():
+-            boot = forward_td(target, b, autocast_dtype)["v_logits"] if target is not None else out["v_logits"].detach()
++            boot_out = forward_td(target, b, autocast_dtype) if target is not None else out
++            boot = boot_out["v_logits"]
++            score_end = b["u_end"] - b["end_target"] @ model.perm_utility_self
++            b["score_td"] = lambda_targets(boot_out["v_score"], score_end, b["step"], b["traj_len"], lam)
+             y = lambda_targets(torch.softmax(boot.float(), -1), b["end_target"], b["step"], b["traj_len"], lam)
+         loss, stats = td_loss(out, b, y, model.perm_utility_self, weights)
+         optimizer.zero_grad(set_to_none=True)
+--- a/value/mjvalue/selfview.py
++++ b/value/mjvalue/selfview.py
+@@ -60,7 +60,7 @@
+ @torch.no_grad()
+ def teacher_targets(teacher, b: dict, autocast_dtype) -> dict:
+     out = forward_td(teacher, b, autocast_dtype)
+-    return {"v_logits": out["v_logits"].float(), "q_logits": out["q_logits"].float()}
++    return {k: out[k].float() for k in ("v_logits", "q_logits", "v_score", "q_score")}
+ 
+ 
+ def forward_sv(model, b: dict, autocast_dtype):
+@@ -91,8 +91,8 @@
+     """返回 (loss, 统计)；统计为批内求和：[V KL, Q KL, V 效用 MSE, 张数 CE, 听牌 BCE, 是否听牌 BCE, 结果 NLL, 样本数]。"""
+     v_ce, v_kl, p_v, v_lp = _soft_ce(teacher["v_logits"], out["v_logits"])
+     q_ce, q_kl, p_q, q_lp = _soft_ce(teacher["q_logits"], out["q_logits"])
+-    v_mse = (v_lp.exp() @ perm_utility_self - p_v @ perm_utility_self).pow(2)
+-    q_mse = (q_lp.exp() @ perm_utility_self - p_q @ perm_utility_self).pow(2)
++    v_mse = ((v_lp.exp() - p_v) @ perm_utility_self + out["v_score"] - teacher["v_score"]).square() + (out["v_score"] - teacher["v_score"]).square()
++    q_mse = ((q_lp.exp() - p_q) @ perm_utility_self + out["q_score"] - teacher["q_score"]).square() + (out["q_score"] - teacher["q_score"]).square()
+     outcome = F.cross_entropy(out["v_outcome"].float(), b["outcome"], reduction="none")
+     loss = v_ce + w["utility"] * v_mse + w["q"] * (q_ce + w["utility"] * q_mse) + w["outcome"] * outcome
+     zero = torch.zeros_like(v_ce)
+@@ -142,8 +142,8 @@
+         _, v_kl, p_v, v_lp = _soft_ce(teacher["v_logits"], out["v_logits"])
+         _, q_kl, p_q, q_lp = _soft_ce(teacher["q_logits"], out["q_logits"])
+         u = perm_utility_self
+-        info = (p_v @ u - v_lp.exp() @ u).double()  # 信息运气 U(V_g) − U(V_h)
+-        info_q = ((p_q @ u - p_v @ u) - (q_lp.exp() @ u - v_lp.exp() @ u)).double()  # 动作层面的信息运气
++        info = (p_v @ u - v_lp.exp() @ u + teacher["v_score"] - out["v_score"]).double()  # 信息运气 U(V_g) − U(V_h)
++        info_q = ((p_q - q_lp.exp()) @ u + teacher["q_score"] - out["q_score"]).double() - info  # 动作层面的信息运气
+         self._add("n", v_kl.shape[0])
+         self._add("kl_v", v_kl.double().sum())
+         self._add("kl_q", q_kl.double().sum())
+--- a/selfplay_v2_20261119/mjselfplay/labels.py
++++ b/selfplay_v2_20261119/mjselfplay/labels.py
+@@ -45,25 +45,28 @@
+ 
+ 
+ @torch.no_grad()
+-def grp_log_probs(grp: GRPModel, boundaries: list[np.ndarray], device) -> list[np.ndarray]:
++def grp_log_probs(grp: GRPModel, boundaries: list[np.ndarray], device, with_score=False) -> list[np.ndarray]:
+     """每场 [局数, 7] → [局数, 24] 校准对数概率（绝对座位排列）。平台按天凤（arena 是天凤规则）。"""
+     try:
+-        return _grp_log_probs_batch(grp, boundaries, device)
++        return _grp_log_probs_batch(grp, boundaries, device, with_score)
+     except torch.cuda.OutOfMemoryError:
+         if len(boundaries) <= 1:
+             raise
+     # Leave the exception scope before retrying so the failed forward's tensors can be freed.
+     middle = len(boundaries) // 2
+-    return grp_log_probs(grp, boundaries[:middle], device) + grp_log_probs(grp, boundaries[middle:], device)
++    return grp_log_probs(grp, boundaries[:middle], device, with_score) + grp_log_probs(grp, boundaries[middle:], device, with_score)
+ 
+ 
+-def _grp_log_probs_batch(grp, boundaries, device):
++def _grp_log_probs_batch(grp, boundaries, device, with_score):
+     T = max(len(b) for b in boundaries)
+     x = torch.zeros(len(boundaries), T, 7, dtype=torch.long, device=device)
+     for i, b in enumerate(boundaries):
+         x[i, :len(b)] = torch.from_numpy(b.astype(np.int64))
+         x[i, len(b):] = x[i, len(b) - 1]  # 填充用最后一行，因果模型不受影响
+-    lp = grp.calibrated_log_probs(grp(x, torch.zeros(len(boundaries), dtype=torch.long, device=device)))
++    logits, score = grp(x, torch.ones(len(boundaries), dtype=torch.long, device=device), with_score=True)
++    lp = grp.calibrated_log_probs(logits)
++    if with_score:
++        return [(lp[i, :len(b)].cpu().numpy(), score[i, :len(b)].cpu().numpy()) for i, b in enumerate(boundaries)]
+     return [lp[i, :len(b)].cpu().numpy() for i, b in enumerate(boundaries)]
+ 
+ 
+@@ -73,8 +76,9 @@
+     texts = [g.text() for g in logs]
+     records = [extract_text(t) for t in texts]
+     boundaries = [r.boundaries for r in records]
++    lp, score = zip(*grp_log_probs(grp, boundaries, device, with_score=True))
+     labels = LabelTable.from_games(boundaries, np.array([r.rank_by_player for r in records]),
+-                                   np.array([r.final_scores for r in records]), grp_log_probs(grp, boundaries, device), device)
++                                   np.array([r.final_scores for r in records]), lp, device, score_predictions=score)
+     # 多场并行编码（释放 GIL，用全部核；结果与逐场 process_game 拼接相同）
+     d = dict(ext.process_games(texts, [list(g.learner_seats) for g in logs], with_obs=True, with_oracle=True,
+                                threads=threads))
+@@ -133,7 +137,7 @@
+ 
+ @torch.no_grad()
+ def _value_outputs(b, vg, vh, autocast_dtype, chunk) -> dict:
+-    out = {k: [] for k in ("u_vg", "u_vh", "u_qh", "vg_v_logits", "vg_q_logits")}
++    out = {k: [] for k in ("u_vg", "u_vh", "u_qh", "vg_v_logits", "vg_q_logits", "vg_v_score", "vg_q_score")}
+     device = next(vg.parameters()).device
+     src = b["action"].device
+     # 跨卡拷贝会等源卡当前 stream 上排着的计算（出牌模型的前向）做完；这个线程在源卡上换一条自己的 stream，
+@@ -148,12 +152,14 @@
+     for sl in _chunks(b["action"].shape[0], chunk):
+         c = _take(b, sl, device)
+         g = forward_td(vg, c, autocast_dtype)
+-        out["u_vg"].append(torch.softmax(g["v_logits"].float(), -1) @ u)
++        out["u_vg"].append(torch.softmax(g["v_logits"].float(), -1) @ u + g["v_score"])
+         out["vg_v_logits"].append(g["v_logits"].float())  # 在线重训复用：V_g 的 TD 自举目标与 V_h 的老师
+         out["vg_q_logits"].append(g["q_logits"].float())
++        out["vg_v_score"].append(g["v_score"])
++        out["vg_q_score"].append(g["q_score"])
+         h = forward_sv(vh, c, autocast_dtype)
+-        out["u_vh"].append(torch.softmax(h["v_logits"].float(), -1) @ u)
+-        out["u_qh"].append(torch.softmax(h["q_logits"].float(), -1) @ u)
++        out["u_vh"].append(torch.softmax(h["v_logits"].float(), -1) @ u + h["v_score"])
++        out["u_qh"].append(torch.softmax(h["q_logits"].float(), -1) @ u + h["q_score"])
+     return out
+ 
+ 
+@@ -189,5 +195,4 @@
+         out |= box["out"]
+     for k, v in out.items():
+         b[k] = torch.cat(v).to(device)
+-    b["u_end"] = b["end_target"] @ vh.perm_utility_self.to(device)
+     return b
+--- a/selfplay_v2_20261119/mjselfplay/human_replay.py
++++ b/selfplay_v2_20261119/mjselfplay/human_replay.py
+@@ -31,7 +31,7 @@
+ from mjvalue.data import StreamLoader, ValueData  # noqa: E402
+ 
+ # 在线重训需要的字段（forward_td / forward_sv / td_loss / sv_loss / lambda_targets / 监控）
+-KEYS = ("obs", "oracle", "tokens", "n_tokens", "mask", "action", "kan_select", "glob", "grp_start", "end_target",
++KEYS = ("obs", "oracle", "tokens", "n_tokens", "mask", "action", "kan_select", "glob", "grp_start", "end_target", "u_end",
+         "step", "traj_len", "outcome", "at_turn", "shanten", "deal_in")
+ HERE = Path(__file__).resolve().parents[1]
+ 
+--- a/selfplay_v2_20261119/mjselfplay/critic.py
++++ b/selfplay_v2_20261119/mjselfplay/critic.py
+@@ -127,7 +127,7 @@
+         这样主线程可以立刻释放整批数据，内存里不会同时压着两次迭代的观测。"""
+         self.sync_wait()
+         sel = _pick_trajectories(b["step"].cpu(), float(self.cfg["selfplay_fraction"]), self.rng)
+-        part = {k: b[k].index_select(0, sel.to(b[k].device)) for k in KEYS + ("vg_v_logits", "vg_q_logits") if k in b}
++        part = {k: b[k].index_select(0, sel.to(b[k].device)) for k in KEYS + ("vg_v_logits", "vg_q_logits", "vg_v_score", "vg_q_score") if k in b}
+         self.error = None
+         self.thread = threading.Thread(target=self._run, args=(part,), daemon=True)
+         self.thread.start()
+@@ -171,9 +171,11 @@
+             # 目标网络（V_g 的 EMA）的输出既是 TD 自举目标，也是 V_h 的老师。自对弈批在打分时已经用推理副本
+             # （= 上次同步时的 EMA）算过，直接复用；人类批现算一次
+             if "vg_v_logits" in c:
+-                teacher = {"v_logits": c["vg_v_logits"].float(), "q_logits": c["vg_q_logits"].float()}
++                teacher = {k: c["vg_" + k].float() for k in ("v_logits", "q_logits", "v_score", "q_score")}
+             else:
+                 teacher = teacher_targets(self.vg_ema, c, self.autocast)
++            score_end = c["u_end"] - c["end_target"] @ self.vg.perm_utility_self
++            c["score_td"] = lambda_targets(teacher["v_score"], score_end, c["step"], c["traj_len"], lam)
+             y = lambda_targets(torch.softmax(teacher["v_logits"], -1), c["end_target"], c["step"], c["traj_len"], lam)
+         loss_g, st_g = td_loss(out, c, y, self.vg.perm_utility_self, self.cfg["td_weights"])
+         self.opt_g.zero_grad(set_to_none=True)
+--- a/selfplay_v2_20261119/mjeval/rollout.py
++++ b/selfplay_v2_20261119/mjeval/rollout.py
+@@ -111,17 +111,18 @@
+                 continue
+             nxt, final = next_boundary(bnd[k], res)
+             if final is not None:
+-                out[i] = self.u[ranks_from_scores(final.tolist())[seat]]
++                from mjgrp.model import complete_pt, PT_SCALE
++                out[i] = complete_pt(ranks_from_scores(final.tolist())[seat], final[seat]) / PT_SCALE
+             else:
+                 seqs.append(np.concatenate([bnd[:k + 1], nxt[None]], 0))
+                 where.append((i, seat))
+         batch_size = 512
+         for start in range(0, len(seqs), batch_size):
+             end = start + batch_size
+-            lps = grp_log_probs(self.grp, seqs[start:end], self.device)
+-            for lp, (i, seat) in zip(lps, where[start:end]):
++            lps = grp_log_probs(self.grp, seqs[start:end], self.device, with_score=True)
++            for (lp, score), (i, seat) in zip(lps, where[start:end]):
+                 p = np.exp(lp[-1].astype(np.float64))
+-                out[i] = float(p @ self.u[self.perm[:, seat]])
++                out[i] = float(p @ self.u[self.perm[:, seat]] + score[-1, seat])
+         return out
+ 
+ 
+--- a/selfplay_v2_20261119/mjselfplay/train_rl.py
++++ b/selfplay_v2_20261119/mjselfplay/train_rl.py
+@@ -364,14 +364,14 @@
+     twin = copy.deepcopy(policy).to(second_dev) if second_dev is not None else None
+     brancher = None
+     if bc["enabled"]:
+-        from mjeval.config import SYMMETRIC  # noqa: PLC0415
++        from mjgrp.model import UTILITY_BY_RANK  # noqa: PLC0415
+ 
+         bdevs = list(dict.fromkeys(slot_devices))
+         branch_type = Brancher
+         if bc.get("process_per_device") and all(d.type == "cuda" for d in bdevs):
+             from .branch_process import ProcessBrancher
+             branch_type = ProcessBrancher
+-        brancher = branch_type(bc, paths["grp"], {d: replicas.get(d, policy) for d in bdevs}, league, SYMMETRIC)
++        brancher = branch_type(bc, paths["grp"], {d: replicas.get(d, policy) for d in bdevs}, league, UTILITY_BY_RANK)
+         if branch_type is not Brancher:
+             print(f"推演使用 {len(bdevs)} 个常驻 GPU 进程，逐卡独立录图与推理", flush=True)
+         print(f"分叉推演：{max(1, int(bc['threads_per_device'])) * len(bdevs)} 个线程（{', '.join(map(str, bdevs))}），每个候选 {bc['k']} 次，"
+--- a/selfplay_v2_20261119/mjselfplay/tournament.py
++++ b/selfplay_v2_20261119/mjselfplay/tournament.py
+@@ -26,7 +26,7 @@
+ def manifest(root, candidate, seeds, seed_start):
+     specs = {
+         'rl_v1': ('policy', root/'../../models/policy/rl_v1_20261019.pt'),
+-        'it140': ('policy', root/'runs/resume140_40h/source_last_it140.pt'),
++        'saint3_mid': ('policy', root/'runs/saint3_mid/selected.pt'),
+         'new': ('policy', candidate),
+         'S42': ('mortal', root/'../../models/baselines/mortal_s42/s42-inference.pth'),
+         'Mortal582500': ('mortal', root/'../../models/baselines/mortal_community/mortal_582500.pth'),
+@@ -79,6 +79,10 @@
+     names = list(cfg['models'])
+     n, seeds = len(names), cfg['seeds']
+     tables = schedule(n)
++    from . import import_deps
++    import_deps()
++    from mjgrp.model import complete_pt
++    points = np.zeros((seeds,n))
+     sums = np.zeros((seeds,n)); counts = np.zeros((seeds,n), dtype=int)
+     ranks = np.zeros((n,4), dtype=int)
+     pair_wins = np.zeros((n,n), dtype=int); pair_games = np.zeros((n,n), dtype=int)
+@@ -87,9 +91,10 @@
+             d = json.loads((out/'parts'/f'{s*len(tables)+t:06d}.json').read_text())
+             assert d['seed_index'] == s and d['table_index'] == t
+             assert d['seats'] == [list(x) for x in expected] and len(d['games']) == 24
+-            for seats, (_, rr) in zip(d['seats'], d['games']):
++            for seats, (scores, rr) in zip(d['seats'], d['games']):
+                 assert sorted(rr) == [0,1,2,3]
+                 for seat, model in enumerate(seats):
++                    points[s,model] += complete_pt(rr[seat], scores[seat])
+                     sums[s,model] += rr[seat]+1; counts[s,model] += 1
+                     ranks[model,rr[seat]] += 1
+                     for other_seat, other in enumerate(seats):
+@@ -102,25 +107,29 @@
+     # Cluster on the shared seed across ALL permutations and lineups.
+     boot = means[np.random.default_rng(20261120).integers(0,seeds,(4000,seeds))].mean(axis=1)
+     ci = np.quantile(boot,[.025,.975],axis=0)
+-    order = np.argsort(avg)
+-    rows = [dict(name=names[i], avg_rank=float(avg[i]), ci95=ci[:,i].tolist(),
++    pt = points / counts
++    indices = np.random.default_rng(20261120).integers(0, seeds, (4000,seeds))
++    pt_ci = np.quantile(pt[indices].mean(1), [.025, .975], axis=0)
++    order = np.argsort(-pt.mean(0))
++    rows = [dict(name=names[i], avg_pt=float(pt[:,i].mean()), pt_ci95=pt_ci[:,i].tolist(), avg_rank=float(avg[i]), ci95=ci[:,i].tolist(),
+                  games=int(counts[:,i].sum()), rank_rate=(ranks[i]/ranks[i].sum()).tolist()) for i in order]
+     pairs = []
+     # Simultaneous conservative normal intervals for all 15 pair differences.
+     from statistics import NormalDist
+     z = NormalDist().inv_cdf(1-.05/(2*(n*(n-1)//2)))
+     for i,j in itertools.combinations(range(n),2):
++        delta_pt = pt[:,i] - pt[:,j]
+         delta = means[:,i]-means[:,j]
+         half = float(z*delta.std(ddof=1)/np.sqrt(seeds))
+-        pairs.append(dict(a=names[i],b=names[j],diff=float(delta.mean()),
++        pairs.append(dict(a=names[i],b=names[j],mean_pt_diff=float(delta_pt.mean()),pt_simultaneous_ci95=(delta_pt.mean()+np.array([-1,1])*z*delta_pt.std(ddof=1)/np.sqrt(seeds)).tolist(),diff=float(delta.mean()),
+                           simultaneous_ci95=[float(delta.mean()-half),float(delta.mean()+half)]))
+     result = dict(complete=True, total_games=seeds*360, ranking=rows, pair_differences=pairs,
+                   head_to_head_wins=pair_wins.tolist(),head_to_head_games=pair_games.tolist(),names=names)
+     write_json(out/'results.json', result)
+-    lines=['# 混合桌循环赛排名','', '按平均顺位排序，越低越好；区间按整组牌山重采样。名次顺序不等于差异均显著。', '',
+-           '| 模型 | 平均顺位 | 95%区间 | 场数 | 一位率 | 四位率 |', '|---|---:|---|---:|---:|---:|']
++    lines=['# 混合桌循环赛排名','', '按每半庄实际雀圣三星段位分从高到低排序。区间按整组牌山重采样。', '',
++           '| 模型 | 平均段位分 | 平均顺位 | 95%区间 | 场数 | 一位率 | 四位率 |', '|---|---:|---:|---|---:|---:|---:|']
+     for r in rows:
+-        lines.append(f"| {r['name']} | {r['avg_rank']:.4f} | {r['ci95'][0]:.4f}–{r['ci95'][1]:.4f} | {r['games']} | {r['rank_rate'][0]:.2%} | {r['rank_rate'][3]:.2%} |")
++        lines.append(f"| {r['name']} | {r['avg_pt']:+.2f} | {r['avg_rank']:.4f} | {r['ci95'][0]:.4f}–{r['ci95'][1]:.4f} | {r['games']} | {r['rank_rate'][0]:.2%} | {r['rank_rate'][3]:.2%} |")
+     lines += ['', '全部两两平均顺位差（前者减后者，负数为前者更好；15项比较同时95%区间，Bonferroni正态近似）：']
+     for p in pairs:
+         lo,hi=p['simultaneous_ci95']
+--- a/selfplay_v2_20261119/mjselfplay/monitor.py
++++ b/selfplay_v2_20261119/mjselfplay/monitor.py
+@@ -31,7 +31,7 @@
+ def alignment(b: dict, utility: torch.Tensor) -> dict:
+     first = b["step"] == 0
+     last = b["step"] == b["traj_len"] - 1
+-    u_grp = torch.softmax(b["grp_start"].float(), -1) @ utility
++    u_grp = b["phi_now"][:, 0]
+     out = {"u_mse_grp": _mean((b["u_end"] - u_grp)[first].pow(2))}
+     for name in ("vg", "vh"):
+         v = b[f"u_{name}"]
+--- a/selfplay_v2_20261119/mjselfplay/evaluate.py
++++ b/selfplay_v2_20261119/mjselfplay/evaluate.py
+@@ -48,6 +48,11 @@
+         style = Counter()
+         for g in logs:
+             style.update(seat_style(g.path, g.learner_seats[0]))
++            from mjgrp.extract import extract_text
++            from mjgrp.model import complete_pt
++            rec = extract_text(g.text())
++            seat = g.learner_seats[0]
++            style["saint3_total_pt"] += complete_pt(rec.rank_by_player[seat], rec.final_scores[seat])
+         return np.asarray(rankings, dtype=float), style
+ 
+     try:
+@@ -55,10 +60,13 @@
+     finally:
+         shutil.rmtree(tmp, ignore_errors=True)
+     ranks = [r for r, _ in out]
+-    style = sum((c for _, c in out), Counter())
++    style = Counter()
++    for _, counts in out:
++        style.update(counts)
++    point_sum = style.pop("saint3_total_pt", 0)
+     blocks = [float((r * np.arange(1, 5)).sum() / r.sum()) for r in ranks]
+     return summarize(blocks, np.sum(ranks, axis=0), seed_start, n_seeds, block) | {
+-        "style": summarize_style(style), "style_counts": dict(style)}
++        "pt": point_sum / np.sum(ranks), "style": summarize_style(style), "style_counts": dict(style)}
+ 
+ 
+ def _ci(values: list[float]) -> tuple[float, float]:

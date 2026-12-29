@@ -1,0 +1,4 @@
+{
+  "model": {"arch": "b1", "oracle_rows": 51, "glob_dim": 10, "grp_prior": true},
+  "train": {"lam": 0.8, "kyoku_per_game": 2, "seats_per_kyoku": 2}
+}

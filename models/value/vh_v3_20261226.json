@@ -1,0 +1,21 @@
+{
+  "name": "vh_v3_20261226",
+  "weights": "vh_v3_20261226.pt",
+  "kind": "selfview_vh_v3",
+  "display_name": "观势 v3",
+  "frozen_at": "2026-12-26",
+  "weights_sha256": "63f1ad3f950c779f31f210b083465e11902514aafcaef714e03443e7f036fefe",
+  "source": "Exported from vh_v3 fine-tuning run (vh_v3_ft_uncal.pt, byte-identical)",
+  "note": "第 80 轮权重，再用真人牌谱微调放铳和听牌输出，未加放铳率校准",
+  "parameters_millions": 23.1,
+  "grp_dependency": "grp_v1_20261013",
+  "details": "Self-view value critic v3 trained via simulated rollout, branching continuation, and human replay fine-tuning.",
+  "eval_7000_human_games": {
+    "tenpai_nll": 0.14089,
+    "tenpai_nll_v2": 0.13744,
+    "dealin_nll": 0.03997,
+    "dealin_nll_v2": 0.03967
+  },
+  "action_correlation": 0.489,
+  "action_correlation_v2": 0.394
+}

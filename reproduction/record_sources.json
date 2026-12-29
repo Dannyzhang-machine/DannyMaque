@@ -1,0 +1,38 @@
+{
+  "dataset": "nikketryhard/tenhou-houou-mjai",
+  "revision": "6450bb584cef43ede3b514df48e301a832c6818b",
+  "dataset_card": "https://huggingface.co/datasets/nikketryhard/tenhou-houou-mjai",
+  "converter": "https://github.com/NikkeTryHard/tenhou-to-mjai",
+  "files": [
+    {
+      "path": "tenhou-houou-2026.tar",
+      "size": 87377920,
+      "sha256": "2780e5747f23afbec04f2cabfb31581ed85cfd2e3a31acba91dff5bad1335893",
+      "url": "https://huggingface.co/datasets/nikketryhard/tenhou-houou-mjai/resolve/6450bb584cef43ede3b514df48e301a832c6818b/tenhou-houou-2026.tar?download=true"
+    },
+    {
+      "path": "tenhou-houou-2024.tar",
+      "size": 1318901760,
+      "sha256": "9fdf13c478d7a3216fa44a634affde3f76c4d16ddd2c9f82c63638141db95641",
+      "url": "https://huggingface.co/datasets/nikketryhard/tenhou-houou-mjai/resolve/6450bb584cef43ede3b514df48e301a832c6818b/tenhou-houou-2024.tar?download=true"
+    },
+    {
+      "path": "majsoul-throne-2023.tar",
+      "size": 1777274880,
+      "sha256": "3c0e45ffefc97db2817dce35d529151911fc8eceb976e220277b2748a3830c9a",
+      "url": "https://huggingface.co/datasets/nikketryhard/tenhou-houou-mjai/resolve/6450bb584cef43ede3b514df48e301a832c6818b/majsoul-throne-2023.tar?download=true"
+    },
+    {
+      "path": "tenhou-houou-2025.tar",
+      "size": 1279897600,
+      "sha256": "da8dfd79b11e3e34bc8fc0e5cf6f0e619b50f16efeab942e3b653e48d5520126",
+      "url": "https://huggingface.co/datasets/nikketryhard/tenhou-houou-mjai/resolve/6450bb584cef43ede3b514df48e301a832c6818b/tenhou-houou-2025.tar?download=true"
+    },
+    {
+      "path": "majsoul-throne-2024.tar",
+      "size": 2116392960,
+      "sha256": "ed930739cba81f2e68197b851f166c20842cd89ed906210597600f83b1af4650",
+      "url": "https://huggingface.co/datasets/nikketryhard/tenhou-houou-mjai/resolve/6450bb584cef43ede3b514df48e301a832c6818b/majsoul-throne-2024.tar?download=true"
+    }
+  ]
+}

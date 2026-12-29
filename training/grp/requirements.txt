@@ -1,0 +1,4 @@
+torch>=2.4
+numpy>=1.26
+# 仅 preprocess 读取 .zst 原始牌谱时需要；服务器只训练时可不装
+zstandard>=0.23

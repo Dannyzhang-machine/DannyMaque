@@ -1,0 +1,61 @@
+{
+  "_note": "决策层面与推演用的源牌局配置示例（不做运气修正，保留牌谱）。路径相对 train/。",
+  "utility": "symmetric",
+  "reference": "rl_v1",
+  "challengers": {
+    "pi0": "policy:../models/policy/pi0_bc_20261016.pt",
+    "rl_v1": "policy:../models/policy/rl_v1_20261019.pt",
+    "rl_v2_final": "policy:runs/rl_v2/snapshots/it01000.pt",
+    "mortal_582500": "mortal:../models/baselines/mortal_community/mortal_582500.pth"
+  },
+  "opponents": {
+    "mortal_582500": {
+      "spec": "mortal:../models/baselines/mortal_community/mortal_582500.pth",
+      "enabled": true
+    },
+    "mortal_s42": {
+      "spec": "mortal:../models/baselines/mortal_s42/s42-inference.pth",
+      "enabled": true
+    },
+    "mortal_local": {
+      "spec": "mortal:../models/baselines/m_deep/model_bestpoint_danny.pth",
+      "enabled": true
+    },
+    "pi0": {
+      "spec": "policy:../models/policy/pi0_bc_20261016.pt",
+      "enabled": true
+    }
+  },
+  "formats": [
+    {
+      "name": "src_mixed",
+      "kind": "mixed",
+      "pool": [
+        "mortal_582500",
+        "mortal_s42",
+        "mortal_local",
+        "pi0"
+      ],
+      "share": 1.0,
+      "primary": true
+    }
+  ],
+  "seeds": {
+    "start": 5000000,
+    "block": 16
+  },
+  "budget": {
+    "hours": 0.5
+  },
+  "luck": {
+    "enabled": false
+  },
+  "resources": {
+    "gpus": "auto",
+    "play_threads": 2,
+    "encode_threads": 1,
+    "rayon_threads": 7,
+    "keep_logs": true,
+    "max_rss_gb": 30.0
+  }
+}

@@ -1,0 +1,211 @@
+diff --git a/src/arena/board.rs b/src/arena/board.rs
+index d2a7273..15bd7be 100644
+--- a/src/arena/board.rs
++++ b/src/arena/board.rs
+@@ -17,6 +17,14 @@ use rand_chacha::ChaCha12Rng;
+ use sha3::{Digest, Sha3_256};
+ use tinyvec::ArrayVec;
+ 
++#[derive(Clone, Copy, Default)]
++pub(super) enum RonRule {
++    #[default]
++    Standard,
++    Shared,
++    Double,
++}
++
+ /// The fields are all pub on purpose so the caller will be able to set the
+ /// yama, doras, scores directly.
+ ///
+@@ -51,6 +59,7 @@ pub struct Board {
+ #[derivative(Default)]
+ pub struct BoardState {
+     board: Board,
++    ron_rule: RonRule,
+     // Absolute seat, with the oya of E1 always being 0
+     oya: u8,
+     player_states: [PlayerState; 4],
+@@ -147,11 +156,16 @@ impl Board {
+     }
+ 
+     pub fn into_state(self) -> BoardState {
++        self.into_state_with_rule(RonRule::Standard)
++    }
++
++    pub(super) fn into_state_with_rule(self, ron_rule: RonRule) -> BoardState {
+         let oya = self.kyoku % 4;
+         let dora_indicators_full = self.dora_indicators.clone();
+ 
+         BoardState {
+             board: self,
++            ron_rule,
+             oya,
+             player_states: array::from_fn(|i| PlayerState::new(i as u8)),
+             dora_indicators_full,
+@@ -487,10 +501,25 @@ impl BoardState {
+                         // > う。積み棒は包。
+                         deltas[pao_target as usize] = -point.ron / 2 - honba_left * 300;
+                         deltas[single_target as usize] -= point.ron / 2; // they may be the same person
++                        deltas[actor] = point.ron + kyotaku_point + honba_left * 300;
+                     } else {
+-                        deltas[single_target as usize] = -point.ron - honba_left * 300;
++                        match self.ron_rule {
++                            RonRule::Standard => {
++                                deltas[single_target as usize] = -point.ron - honba_left * 300;
++                                deltas[actor] = point.ron + kyotaku_point + honba_left * 300;
++                            }
++                            RonRule::Shared => {
++                                let payment = ((point.ron + 299) / 300 + honba_left) * 100;
++                                deltas.fill(-payment);
++                                deltas[actor] = 3 * payment + kyotaku_point;
++                            }
++                            RonRule::Double => {
++                                let payment = 2 * point.ron + honba_left * 300;
++                                deltas[single_target as usize] = -payment;
++                                deltas[actor] = payment + kyotaku_point;
++                            }
++                        }
+                     }
+-                    deltas[actor] = point.ron + kyotaku_point + honba_left * 300;
+ 
+                     kyotaku_point = 0;
+                     honba_left = 0;
+diff --git a/src/arena/game.rs b/src/arena/game.rs
+index 9fee2df..5b3fdc7 100644
+--- a/src/arena/game.rs
++++ b/src/arena/game.rs
+@@ -1,4 +1,4 @@
+-use super::board::{Board, BoardState, Poll};
++use super::board::{Board, BoardState, Poll, RonRule};
+ use super::result::GameResult;
+ use crate::agent::BatchAgent;
+ use crate::mjai::EventExt;
+@@ -12,6 +12,7 @@ use ndarray::prelude::*;
+ pub struct BatchGame {
+     /// 8 for hanchan and 4 for tonpuu
+     pub length: u8,
++    ron_rule: RonRule,
+     pub init_scores: [i32; 4],
+     pub disable_progress_bar: bool,
+ }
+@@ -27,6 +28,7 @@ pub struct Index {
+ #[derive(Default)]
+ struct Game {
+     length: u8,
++    ron_rule: RonRule,
+     seed: (u64, u64),
+     indexes: [Index; 4],
+ 
+@@ -83,7 +85,7 @@ impl Game {
+                 ..Default::default()
+             };
+             next_board.init_from_seed(self.seed);
+-            self.board = next_board.into_state();
++            self.board = next_board.into_state_with_rule(self.ron_rule);
+             self.kyoku_started = true;
+         }
+ 
+@@ -220,8 +222,17 @@ impl Game {
+ 
+ impl BatchGame {
+     pub const fn tenhou_hanchan(disable_progress_bar: bool) -> Self {
++        Self::with_rules(disable_progress_bar, 8, RonRule::Standard)
++    }
++
++    pub(super) const fn with_rules(
++        disable_progress_bar: bool,
++        length: u8,
++        ron_rule: RonRule,
++    ) -> Self {
+         Self {
+-            length: 8,
++            length,
++            ron_rule,
+             init_scores: [25000; 4],
+             disable_progress_bar,
+         }
+@@ -255,6 +266,7 @@ impl BatchGame {
+ 
+                 let game = Box::new(Game {
+                     length: self.length,
++                    ron_rule: self.ron_rule,
+                     seed,
+                     indexes: *idxs,
+                     scores: self.init_scores,
+diff --git a/src/arena/table.rs b/src/arena/table.rs
+index f761264..e35c23c 100644
+--- a/src/arena/table.rs
++++ b/src/arena/table.rs
+@@ -7,6 +7,7 @@
+ //! 同一个 Python 引擎对象可以出现在多个位置，它只会被建成一个 agent（按 Python 对象的身份去重），
+ //! 所以一桌里三家都是同一个模型时，三家的局面会合成一批。
+ 
++use super::board::RonRule;
+ use super::game::{BatchGame, Index};
+ use super::result::GameResult;
+ use crate::agent::{BatchAgent, new_py_agent};
+@@ -18,6 +19,7 @@ use std::path::PathBuf;
+ use anyhow::{Result, ensure};
+ use flate2::Compression;
+ use flate2::read::GzEncoder;
++use pyo3::exceptions::PyValueError;
+ use pyo3::prelude::*;
+ use rayon::prelude::*;
+ 
+@@ -109,21 +111,41 @@ fn extract_game_stats(r: &GameResult) -> (u32, u32, [[i64; 14]; 4]) {
+ }
+ 
+ #[pyclass]
+-#[derive(Clone, Default)]
++#[derive(Clone, derivative::Derivative)]
++#[derivative(Default)]
+ pub struct Table {
+     pub disable_progress_bar: bool,
+     pub log_dir: Option<String>,
++    ron_rule: RonRule,
++    #[derivative(Default(value = "8"))]
++    game_length: u8,
+ }
+ 
+ #[pymethods]
+ impl Table {
+     #[new]
+-    #[pyo3(signature = (*, disable_progress_bar = true, log_dir = None))]
+-    const fn new(disable_progress_bar: bool, log_dir: Option<String>) -> Self {
+-        Self {
++    #[pyo3(signature = (*, disable_progress_bar = true, log_dir = None, ron_rule = "standard", game_length = 8))]
++    fn new(
++        disable_progress_bar: bool,
++        log_dir: Option<String>,
++        ron_rule: &str,
++        game_length: u8,
++    ) -> PyResult<Self> {
++        let ron_rule = match ron_rule {
++            "standard" => RonRule::Standard,
++            "shared" => RonRule::Shared,
++            "double" => RonRule::Double,
++            _ => return Err(PyValueError::new_err("ron_rule must be standard, shared or double")),
++        };
++        if !matches!(game_length, 4 | 8) {
++            return Err(PyValueError::new_err("game_length must be 4 or 8"));
++        }
++        Ok(Self {
+             disable_progress_bar,
+             log_dir,
+-        }
++            ron_rule,
++            game_length,
++        })
+     }
+ 
+     /// 打一批半庄。
+@@ -234,7 +256,8 @@ impl Table {
+                 .zip(&player_ids)
+                 .map(|(obj, ids)| new_py_agent(obj, ids))
+                 .collect::<Result<Vec<Box<dyn BatchAgent>>>>()?;
+-            let batch_game = BatchGame::tenhou_hanchan(self.disable_progress_bar);
++            let batch_game =
++                BatchGame::with_rules(self.disable_progress_bar, self.game_length, self.ron_rule);
+             let results = batch_game.run(&mut agents, &indexes, &seeds)?;
+ 
+             if let (Some(dir), Some(names)) = (&self.log_dir, &log_names) {

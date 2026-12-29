@@ -1,0 +1,15 @@
+{
+  "engines": {
+    "sp": "sp",
+    "rl_v1": "policy:models/policy/rl_v1_20261019.pt",
+    "Mortal582500": "mortal:models/baselines/mortal_community/mortal_582500.pth",
+    "S42": "mortal:models/baselines/mortal_s42/s42-inference.pth",
+    "pi0": "policy:models/policy/pi0_bc_20261016.pt"
+  },
+  "tables": {
+    "mix_a": ["Mortal582500", "rl_v1", "pi0", "sp"],
+    "mix_b": ["Mortal582500", "rl_v1", "Mortal582500", "pi0"],
+    "holdout_a": ["S42", "Mortal582500", "rl_v1", "pi0"],
+    "holdout_b": ["S42", "Mortal582500", "rl_v1", "sp"]
+  }
+}

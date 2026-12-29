@@ -1,0 +1,59 @@
+{
+ "m298k": {
+  "spec": "mortal:$HOME/DannyMaque/models/baselines/mortal_298k/mortal_298k.pth",
+  "geometry": [
+   40,
+   192
+  ],
+  "scores": [
+   -400,
+   44700,
+   26400,
+   29300
+  ],
+  "ranks": [
+   3,
+   0,
+   2,
+   1
+  ]
+ },
+ "m582500": {
+  "spec": "mortal:$HOME/DannyMaque/models/baselines/mortal_community/mortal_582500.pth",
+  "geometry": [
+   40,
+   192
+  ],
+  "scores": [
+   23200,
+   36600,
+   24600,
+   15600
+  ],
+  "ranks": [
+   2,
+   0,
+   1,
+   3
+  ]
+ },
+ "MortalC": {
+  "spec": "mortal:$HOME/DannyMaque/software/Model/checkpoint/model_bestpoint_danny.pth",
+  "geometry": [
+   54,
+   256
+  ],
+  "scores": [
+   1800,
+   31200,
+   34200,
+   32800
+  ],
+  "ranks": [
+   3,
+   2,
+   0,
+   1
+  ]
+ }
+}

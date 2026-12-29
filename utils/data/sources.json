@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "dataset": "nikketryhard/tenhou-houou-mjai",
+  "revision": "6450bb584cef43ede3b514df48e301a832c6818b",
+  "dataset_card": "https://huggingface.co/datasets/nikketryhard/tenhou-houou-mjai",
+  "converter": "https://github.com/NikkeTryHard/tenhou-to-mjai",
+  "protocol": "https://gimite.net/pukiwiki/index.php?Mjai%20%E9%BA%BB%E9%9B%80AI%E5%AF%BE%E6%88%A6%E3%82%B5%E3%83%BC%E3%83%90",
+  "upstream": "https://tenhou.net/sc/",
+  "license": "other; third-party Tenhou records; converter Apache-2.0 does not grant rights to logs",
+  "quarantined_files": [
+    {
+      "path": "majsoul-throne-2025.tar",
+      "size": 1530920960,
+      "sha256": "9e27c4e38ad5614dbaee0763bbd6bb04c44d797eaa3da0d00f6ddd78d02c7bf2",
+      "url": "https://huggingface.co/datasets/nikketryhard/tenhou-houou-mjai/resolve/6450bb584cef43ede3b514df48e301a832c6818b/majsoul-throne-2025.tar?download=true",
+      "reason": "First 64 records are Tenhou 2024, content-identical to the first 64 games in tenhou-houou-2024.tar; contradicts Mahjong Soul 2025 dataset card. Exclude from training."
+    }
+  ],
+  "files": [
+    {
+      "path": "tenhou-houou-2026.tar",
+      "size": 87377920,
+      "sha256": "2780e5747f23afbec04f2cabfb31581ed85cfd2e3a31acba91dff5bad1335893",
+      "url": "https://huggingface.co/datasets/nikketryhard/tenhou-houou-mjai/resolve/6450bb584cef43ede3b514df48e301a832c6818b/tenhou-houou-2026.tar?download=true"
+    },
+    {
+      "path": "tenhou-houou-2024.tar",
+      "size": 1318901760,
+      "sha256": "9fdf13c478d7a3216fa44a634affde3f76c4d16ddd2c9f82c63638141db95641",
+      "url": "https://huggingface.co/datasets/nikketryhard/tenhou-houou-mjai/resolve/6450bb584cef43ede3b514df48e301a832c6818b/tenhou-houou-2024.tar?download=true"
+    },
+    {
+      "path": "majsoul-throne-2023.tar",
+      "size": 1777274880,
+      "sha256": "3c0e45ffefc97db2817dce35d529151911fc8eceb976e220277b2748a3830c9a",
+      "url": "https://huggingface.co/datasets/nikketryhard/tenhou-houou-mjai/resolve/6450bb584cef43ede3b514df48e301a832c6818b/majsoul-throne-2023.tar?download=true"
+    },
+    {
+      "path": "tenhou-houou-2025.tar",
+      "size": 1279897600,
+      "sha256": "da8dfd79b11e3e34bc8fc0e5cf6f0e619b50f16efeab942e3b653e48d5520126",
+      "url": "https://huggingface.co/datasets/nikketryhard/tenhou-houou-mjai/resolve/6450bb584cef43ede3b514df48e301a832c6818b/tenhou-houou-2025.tar?download=true"
+    },
+    {
+      "path": "majsoul-throne-2024.tar",
+      "size": 2116392960,
+      "sha256": "ed930739cba81f2e68197b851f166c20842cd89ed906210597600f83b1af4650",
+      "url": "https://huggingface.co/datasets/nikketryhard/tenhou-houou-mjai/resolve/6450bb584cef43ede3b514df48e301a832c6818b/majsoul-throne-2024.tar?download=true"
+    }
+  ]
+}

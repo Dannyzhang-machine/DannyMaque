@@ -1,0 +1,14 @@
+cff-version: 1.2.0
+message: "Please cite this software and include the Git commit used in your work."
+type: software
+title: DannyMaque
+authors:
+  - name: Dannyzhang-machine
+repository-code: https://github.com/Dannyzhang-machine/DannyMaque
+url: https://github.com/Dannyzhang-machine/DannyMaque
+license: AGPL-3.0-or-later
+keywords:
+  - Riichi Mahjong
+  - reinforcement learning
+  - opponent adaptation
+  - multiplayer games

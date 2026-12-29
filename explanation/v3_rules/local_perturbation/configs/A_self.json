@@ -1,0 +1,4 @@
+{
+  "engines": {"it240": "policy:models/policy/it240.pt"},
+  "tables": {"self": ["it240", "it240", "it240", "it240"]}
+}

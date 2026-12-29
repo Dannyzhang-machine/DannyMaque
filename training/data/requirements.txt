@@ -1,0 +1,2 @@
+# The parser itself uses the standard library. This dependency reads the pinned .zst shard.
+zstandard>=0.23,<1

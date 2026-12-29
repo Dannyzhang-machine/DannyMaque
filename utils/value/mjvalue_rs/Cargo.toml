@@ -1,0 +1,33 @@
+[package]
+name = "mjvalue_rs"
+version = "0.1.0"
+edition = "2024"
+# Links Mortal's libriichi (AGPL-3.0-or-later); this extension inherits the same license.
+license = "AGPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "mjvalue_rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# External patched libriichi prepared by `python scripts/setup_engine.py`
+# (Equim-chan/Mortal@0cff2b52 + patches/libriichi.patch; see patches/README.md).
+# Default features disabled so the system allocator is used instead of mimalloc.
+libriichi = { path = "../../../external/libriichi", default-features = false }
+pyo3 = { version = "0.25", features = ["extension-module", "anyhow"] }
+numpy = "0.25"
+ndarray = "0.16"
+serde_json = "1"
+anyhow = "1"
+zstd = "0.13"
+memmap2 = "0.9"
+rand = "0.9"
+rand_chacha = "0.9"
+crossbeam-channel = "0.5"
+half = "2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

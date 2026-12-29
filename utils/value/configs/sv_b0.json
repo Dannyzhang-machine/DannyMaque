@@ -1,0 +1,4 @@
+{
+  "model": {"arch": "b0", "glob_dim": 10, "grp_prior": true, "belief_head": true},
+  "train": {"epochs": 1}
+}

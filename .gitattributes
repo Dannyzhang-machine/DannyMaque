@@ -1,0 +1,25 @@
+* text=auto
+*.py text eol=lf
+*.sh text eol=lf
+*.rs text eol=lf
+*.cu text eol=lf
+*.cuh text eol=lf
+*.lean text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+/reproduction/analysis/lineup_margins.csv text eol=lf
+*.md text eol=lf
+*.cff text eol=lf
+*.patch text eol=lf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.pt binary
+*.pth binary
+*.npz binary
+*.npy binary
+*.pyd binary
+*.so binary
+*.dll binary
+
+*.pdf binary
+*.patch whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab

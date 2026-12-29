@@ -1,0 +1,7 @@
+"""D 的表 tab:field。主循环赛 39 个策略里的 14 行。python make_table.py → table.tex（只有表身，正文手工贴入）。Elo 的 ± 为 95%，按牌山整组重抽。"""
+import numpy as np; from pathlib import Path
+H = Path(__file__).resolve().parent; A = H.parents[2] / "explanation/v14_elo/analysis"; z, e = np.load(A / "style.npz"), np.load(A / "elo.npz"); N = list(np.load(H / "data.npz")["names"][:39]); p0 = N.index("pi0"); se = (e["B"] - e["B"][:, [p0]]).std(0); assert abs(e["E"][p0] - 1500) < 1e-6
+th = lambda k: rf"\quad $\theta={k}$"; R = [[("$\\pizero$, imitation", "pi0"), ("$\\rlvone$, match results", "rl_v1"), ("$\\pitop$, shared walls after $\\rlvone$", "it240")], [(th(k) + s, n) for k, s, n in ((-3, ", only first rewarded", "L-3_200"), (-2, "", "L-2_200"), (-1, "", "L-1_200"), (0, ", standard", "L0_200"), (0, ", second seed", "L0b_200"), (1, "", "L+1_200"), (2, "", "L+2_200"), (3, ", only fourth penalized", "L+3_200"))], [(m, m) for m in ("M-DQN", "M-CQL", "M-Deep", "M-Unseen")]]
+def row(l, n):
+    i = N.index(n); C = 100 * z["C"][i]; pm = "" if n == "pi0" else rf"\pm{1.96 * se[i]:.1f}"; return rf"{l} & ${e['E'][i]:.1f}{pm}$ & {e['R'][i]:.3f} & {C[0]:.1f}\% & {C[3]:.1f}\% & {100 * z['win'][i]:.1f}\% & {100 * z['deal'][i]:.1f}\%\\"
+b = [[row(*x) for x in g] for g in R]; b[1].insert(0, r"Shared walls from $\pizero$, iteration 200 & & & & & &\\"); (H / "table.tex").write_text("\n\\midrule\n".join("\n".join(g) for g in b) + "\n", encoding="utf-8", newline="\n"); print((H / "table.tex").read_text(encoding="utf-8"))

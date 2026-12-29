@@ -1,0 +1,5 @@
+torch>=2.4
+numpy>=1.26
+# 预处理读取 .zst 原始牌谱、测试读取压缩牌谱块
+zstandard>=0.23
+# Rust 扩展另需 Rust ≥ 1.85（scripts/build_rust.sh 会检查并提示安装方法）

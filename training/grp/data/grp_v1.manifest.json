@@ -1,0 +1,139 @@
+{
+  "schema_version": 1,
+  "boundary_fields": [
+    "round_idx",
+    "honba",
+    "kyotaku",
+    "s0",
+    "s1",
+    "s2",
+    "s3"
+  ],
+  "score_unit": 100,
+  "platforms": {
+    "tenhou": 0,
+    "majsoul": 1
+  },
+  "splits": {
+    "train": 0,
+    "valid_select": 1,
+    "valid_calib": 2,
+    "test": 3
+  },
+  "archives": [
+    {
+      "path": "majsoul-throne-2023.tar",
+      "size": 1777274880,
+      "expected_sha256": "3c0e45ffefc97db2817dce35d529151911fc8eceb976e220277b2748a3830c9a",
+      "sha256": "3c0e45ffefc97db2817dce35d529151911fc8eceb976e220277b2748a3830c9a",
+      "members": 243752,
+      "kept": 243308,
+      "rejected": 444
+    },
+    {
+      "path": "majsoul-throne-2024.tar",
+      "size": 2116392960,
+      "expected_sha256": "ed930739cba81f2e68197b851f166c20842cd89ed906210597600f83b1af4650",
+      "sha256": "ed930739cba81f2e68197b851f166c20842cd89ed906210597600f83b1af4650",
+      "members": 288341,
+      "kept": 287811,
+      "rejected": 530
+    },
+    {
+      "path": "tenhou-houou-2024.tar",
+      "size": 1318901760,
+      "expected_sha256": "9fdf13c478d7a3216fa44a634affde3f76c4d16ddd2c9f82c63638141db95641",
+      "sha256": "9fdf13c478d7a3216fa44a634affde3f76c4d16ddd2c9f82c63638141db95641",
+      "members": 184424,
+      "kept": 184170,
+      "rejected": 254
+    },
+    {
+      "path": "tenhou-houou-2025.tar",
+      "size": 1279897600,
+      "expected_sha256": "da8dfd79b11e3e34bc8fc0e5cf6f0e619b50f16efeab942e3b653e48d5520126",
+      "sha256": "da8dfd79b11e3e34bc8fc0e5cf6f0e619b50f16efeab942e3b653e48d5520126",
+      "members": 178897,
+      "kept": 178648,
+      "rejected": 249
+    },
+    {
+      "path": "tenhou-houou-2026.tar",
+      "size": 87377920,
+      "expected_sha256": "2780e5747f23afbec04f2cabfb31581ed85cfd2e3a31acba91dff5bad1335893",
+      "sha256": "2780e5747f23afbec04f2cabfb31581ed85cfd2e3a31acba91dff5bad1335893",
+      "members": 12188,
+      "kept": 12178,
+      "rejected": 10
+    }
+  ],
+  "games_kept": 906115,
+  "boundaries": 9573168,
+  "max_rounds_per_game": 29,
+  "duplicates_removed": 0,
+  "rejected": {
+    "score_continuity": 1470,
+    "settle_sum": 17
+  },
+  "libriichi_crosscheck": {
+    "checked_games": 906115,
+    "mismatches": {}
+  },
+  "split_summary": {
+    "train/tenhou": {
+      "games": 337496,
+      "boundaries": 3572858,
+      "date_min": 20240101,
+      "date_max": 20251113
+    },
+    "train/majsoul": {
+      "games": 478007,
+      "boundaries": 5045565,
+      "date_min": 20230101,
+      "date_max": 20241022
+    },
+    "valid_select/tenhou": {
+      "games": 9332,
+      "boundaries": 98329,
+      "date_min": 20251113,
+      "date_max": 20251219
+    },
+    "valid_select/majsoul": {
+      "games": 13262,
+      "boundaries": 139965,
+      "date_min": 20241022,
+      "date_max": 20241124
+    },
+    "valid_calib/tenhou": {
+      "games": 9418,
+      "boundaries": 99625,
+      "date_min": 20251113,
+      "date_max": 20251219
+    },
+    "valid_calib/majsoul": {
+      "games": 13294,
+      "boundaries": 139629,
+      "date_min": 20241022,
+      "date_max": 20241124
+    },
+    "test/tenhou": {
+      "games": 18750,
+      "boundaries": 198827,
+      "date_min": 20251219,
+      "date_max": 20260123
+    },
+    "test/majsoul": {
+      "games": 26556,
+      "boundaries": 278370,
+      "date_min": 20241124,
+      "date_max": 20241231
+    }
+  },
+  "valid_frac": 0.05,
+  "test_frac": 0.05,
+  "limit_per_archive": 0,
+  "output": "grp_v1.npz",
+  "output_sha256": "f4369d15d7cabe8bd5b1314c39b5bb6641d963bb68e6a4d0dee7c1f060c448be",
+  "seconds": 92.4,
+  "workers": 20
+}

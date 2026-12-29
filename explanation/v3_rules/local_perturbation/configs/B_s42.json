@@ -1,0 +1,7 @@
+{
+  "engines": {
+    "it240": "policy:models/policy/it240.pt",
+    "S42": "mortal:models/baselines/mortal_s42/s42-inference.pth"
+  },
+  "tables": {"s42": ["it240", "S42", "S42", "S42"]}
+}

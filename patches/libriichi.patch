@@ -1,0 +1,2982 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 697515a..6689e5f 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -37,6 +37,7 @@ mimalloc = { version = "0.1", default-features = false, optional = true }
+ 
+ [build-dependencies]
+ pyo3-build-config = "0.25"
++flate2 = "1"
+ 
+ [dev-dependencies]
+ criterion = "0.6"
+@@ -46,8 +47,16 @@ name = "bench"
+ harness = false
+ 
+ [features]
+-default = ["pymod", "mimalloc"]
++# 补丁 4：默认不用 mimalloc，用系统分配器（mimalloc v3 在 dlopen 进来的扩展里新线程初始化时段错误、退出线程的堆不回收，见 PATCHES.md）
++default = ["pymod"]
+ mimalloc = ["dep:mimalloc"]
+ pymod = ["pyo3/extension-module"]
+ abi3 = ["pyo3/abi3"]
+ sp_reproduce_cpp_ver = []
++
++# 上游放在 workspace 根目录的 release 配置（单独编译本 crate 时生效）
++[profile.release]
++lto = true
++codegen-units = 1
++debug = 1
++overflow-checks = false
+diff --git a/build.rs b/build.rs
+index dace4a9..5893118 100644
+--- a/build.rs
++++ b/build.rs
+@@ -1,3 +1,21 @@
++use std::io::Read;
+ fn main() {
+     pyo3_build_config::add_extension_module_link_args();
++    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
++    for (name, rows) in [("jihai", 78032), ("suhai", 1940777)] {
++        let path = format!("src/algo/data/shanten_{name}.bin.gz");
++        println!("cargo:rerun-if-changed={path}");
++        let file = std::fs::File::open(path).unwrap();
++        let mut packed = Vec::new();
++        flate2::read::GzDecoder::new(file)
++            .read_to_end(&mut packed)
++            .unwrap();
++        assert_eq!(packed.len(), rows * 5);
++        let mut expanded = Vec::with_capacity(rows * 10);
++        for byte in packed {
++            expanded.push(byte & 15);
++            expanded.push(byte >> 4);
++        }
++        std::fs::write(out.join(format!("shanten_{name}.raw")), expanded).unwrap();
++    }
+ }
+diff --git a/src/agent/mortal.rs b/src/agent/mortal.rs
+index e1b14ee..cb91be5 100644
+--- a/src/agent/mortal.rs
++++ b/src/agent/mortal.rs
+@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
+ use anyhow::{Context, Result, ensure};
+ use crossbeam::sync::WaitGroup;
+ use ndarray::prelude::*;
+-use numpy::{PyArray1, PyArray2};
++use numpy::{PyArray2, PyArray3};
+ use parking_lot::Mutex;
+ use pyo3::intern;
+ use pyo3::prelude::*;
+@@ -19,6 +19,8 @@ pub struct MortalBatchAgent {
+     engine: PyObject,
+     is_oracle: bool,
+     version: u32,
++    gpu_sp: bool,
++    actions_only: bool,
+     enable_quick_eval: bool,
+     enable_rule_based_agari_guard: bool,
+     name: String,
+@@ -39,9 +41,10 @@ pub struct MortalBatchAgent {
+ }
+ 
+ struct SyncFields {
+-    states: Vec<Array2<f32>>,
++    states_batch: Array3<f32>,
++    masks_batch: Array2<bool>,
+     invisible_states: Vec<Array2<f32>>,
+-    masks: Vec<Array1<bool>>,
++    batch_len: usize,
+     action_idxs: Vec<usize>,
+     kan_action_idxs: Vec<Option<usize>>,
+ }
+@@ -73,6 +76,18 @@ impl MortalBatchAgent {
+                 ))
+             })?;
+ 
++        let gpu_sp = Python::with_gil(|py| -> PyResult<bool> {
++            let obj = engine.bind_borrowed(py);
++            if obj.hasattr("gpu_sp")? { obj.getattr("gpu_sp")?.extract() } else { Ok(false) }
++        })?;
++        let actions_only = Python::with_gil(|py| -> PyResult<bool> {
++            let obj = engine.bind_borrowed(py);
++            if obj.hasattr("branch_actions_only")? && obj.getattr("branch_actions_only")?.extract::<bool>()? {
++                Ok(obj.hasattr("react_actions")?)
++            } else {
++                Ok(false)
++            }
++        })?;
+         let size = player_ids.len();
+         let quick_eval_reactions = if enable_quick_eval {
+             vec![None; size]
+@@ -80,9 +95,10 @@ impl MortalBatchAgent {
+             vec![]
+         };
+         let sync_fields = Arc::new(Mutex::new(SyncFields {
+-            states: vec![],
++            states_batch: Array3::zeros((0, 0, 0)),
++            masks_batch: Array2::default((0, 0)),
+             invisible_states: vec![],
+-            masks: vec![],
++            batch_len: 0,
+             action_idxs: vec![0; size],
+             kan_action_idxs: vec![None; size],
+         }));
+@@ -95,6 +111,8 @@ impl MortalBatchAgent {
+             enable_rule_based_agari_guard,
+             name,
+             player_ids: player_ids.to_vec(),
++            gpu_sp,
++            actions_only,
+ 
+             actions: vec![],
+             q_values: vec![],
+@@ -116,40 +134,66 @@ impl MortalBatchAgent {
+         mem::take(&mut self.wg).wait();
+         let mut sync_fields = self.sync_fields.lock();
+ 
+-        if sync_fields.states.is_empty() {
++        if sync_fields.batch_len == 0 {
+             return Ok(());
+         }
+ 
+         let start = Instant::now();
+-        self.last_batch_size = sync_fields.states.len();
+-
+-        (self.actions, self.q_values, self.masks_recv, self.is_greedy) = Python::with_gil(|py| {
+-            let states: Vec<_> = sync_fields
+-                .states
+-                .drain(..)
+-                .map(|v| PyArray2::from_owned_array(py, v))
+-                .collect();
+-            let masks: Vec<_> = sync_fields
+-                .masks
+-                .drain(..)
+-                .map(|v| PyArray1::from_owned_array(py, v))
+-                .collect();
+-            let invisible_states: Option<Vec<_>> = self.is_oracle.then(|| {
+-                sync_fields
+-                    .invisible_states
+-                    .drain(..)
+-                    .map(|v| PyArray2::from_owned_array(py, v))
+-                    .collect()
+-            });
+-
+-            let args = (states, masks, invisible_states);
+-            self.engine
+-                .bind_borrowed(py)
+-                .call_method1(intern!(py, "react_batch"), args)
+-                .context("failed to execute `react_batch` on Python engine")?
+-                .extract()
+-                .context("failed to extract to Rust type")
+-        })?;
++        let n = sync_fields.batch_len;
++        self.last_batch_size = n;
++        sync_fields.batch_len = 0;
++
++        let states_full = mem::replace(&mut sync_fields.states_batch, Array3::zeros((0, 0, 0)));
++        let masks_full = mem::replace(&mut sync_fields.masks_batch, Array2::default((0, 0)));
++        let states_batch = if states_full.len_of(Axis(0)) == n {
++            states_full
++        } else if self.actions_only {
++            // The greedy evaluator consumes the prefix in place and retains no log tensors.
++            states_full.slice_move(s![..n, .., ..])
++        } else {
++            states_full.slice(s![..n, .., ..]).to_owned()
++        };
++        let masks_batch = if masks_full.len_of(Axis(0)) == n {
++            masks_full
++        } else if self.actions_only {
++            masks_full.slice_move(s![..n, ..])
++        } else {
++            masks_full.slice(s![..n, ..]).to_owned()
++        };
++
++        if self.actions_only && !self.enable_rule_based_agari_guard {
++            self.actions = Python::with_gil(|py| {
++                let states = PyArray3::from_owned_array(py, states_batch);
++                let masks = PyArray2::from_owned_array(py, masks_batch);
++                let args = (states, masks, Option::<Vec<PyObject>>::None);
++                self.engine
++                    .bind_borrowed(py)
++                    .call_method1(intern!(py, "react_actions"), args)
++                    .context("failed to execute `react_actions` on Python engine")?
++                    .extract()
++                    .context("failed to extract actions to Rust type")
++            })?;
++        } else {
++            (self.actions, self.q_values, self.masks_recv, self.is_greedy) = Python::with_gil(|py| {
++                let states = PyArray3::from_owned_array(py, states_batch);
++                let masks = PyArray2::from_owned_array(py, masks_batch);
++                let invisible_states: Option<Vec<_>> = self.is_oracle.then(|| {
++                    sync_fields
++                        .invisible_states
++                        .drain(..)
++                        .map(|v| PyArray2::from_owned_array(py, v))
++                        .collect()
++                });
++
++                let args = (states, masks, invisible_states);
++                self.engine
++                    .bind_borrowed(py)
++                    .call_method1(intern!(py, "react_batch"), args)
++                    .context("failed to execute `react_batch` on Python engine")?
++                    .extract()
++                    .context("failed to extract to Rust type")
++            })?;
++        }
+ 
+         self.last_eval_elapsed = Instant::now()
+             .checked_duration_since(start)
+@@ -249,40 +293,56 @@ impl BatchAgent for MortalBatchAgent {
+             state.ankan_candidates().len() + state.kakan_candidates().len() > 1
+         };
+ 
++        let max_rows = self.player_ids.len() * 2 + 16;
++        let (kan_slot, main_slot, states_ptr, masks_ptr) = {
++            let sf = &mut *self.sync_fields.lock();
++            if sf.batch_len == 0 {
++                let obs_rows = crate::consts::obs_shape(self.version).0;
++                sf.states_batch = Array3::<f32>::zeros((max_rows.max(8), obs_rows, 34));
++                sf.masks_batch = Array2::<bool>::default((max_rows.max(8), ACTION_SPACE));
++            }
++            let k_slot = if need_kan_select {
++                let s = sf.batch_len;
++                sf.batch_len += 1;
++                sf.kan_action_idxs[index] = Some(s);
++                if let Some(inv) = invisible_state.clone() {
++                    sf.invisible_states.push(inv);
++                }
++                Some(s)
++            } else {
++                None
++            };
++            let m_slot = sf.batch_len;
++            sf.batch_len += 1;
++            sf.action_idxs[index] = m_slot;
++            if let Some(inv) = invisible_state {
++                sf.invisible_states.push(inv);
++            }
++            (k_slot, m_slot, sf.states_batch.as_mut_ptr() as usize, sf.masks_batch.as_mut_ptr() as usize)
++        };
++
+         let version = self.version;
++        let gpu_sp = self.gpu_sp;
++        let obs_stride = crate::consts::obs_shape(version).0 * 34;
+         let state = state.clone();
+-        let sync_fields = Arc::clone(&self.sync_fields);
+         let wg = self.wg.clone();
+         rayon::spawn(move || {
+             let _wg = wg;
+ 
+-            // Encode features in parallel within the game batch to utilize
+-            // multiple cores, as this can be very CPU-intensive, especially for
+-            // the sp feature (since v4).
+-            let kan = need_kan_select.then(|| state.encode_obs(version, true));
+-            let (feature, mask) = state.encode_obs(version, false);
+-
+-            let SyncFields {
+-                states,
+-                invisible_states,
+-                masks,
+-                action_idxs,
+-                kan_action_idxs,
+-            } = &mut *sync_fields.lock();
+-            if let Some((kan_feature, kan_mask)) = kan {
+-                kan_action_idxs[index] = Some(states.len());
+-                states.push(kan_feature);
+-                masks.push(kan_mask);
+-                if let Some(invisible_state) = invisible_state.clone() {
+-                    invisible_states.push(invisible_state);
++            // Encode features in parallel within the game batch and copy directly
++            // into the pre-allocated contiguous batch slice without taking a lock.
++            let encode = |kan| if gpu_sp { state.encode_sp_staging(version, kan) } else { state.encode_obs(version, kan) };
++            if let Some(k_idx) = kan_slot {
++                let (kan_feature, kan_mask) = encode(true);
++                unsafe {
++                    std::ptr::copy_nonoverlapping(kan_feature.as_ptr(), (states_ptr as *mut f32).add(k_idx * obs_stride), obs_stride);
++                    std::ptr::copy_nonoverlapping(kan_mask.as_ptr(), (masks_ptr as *mut bool).add(k_idx * ACTION_SPACE), ACTION_SPACE);
+                 }
+             }
+-
+-            action_idxs[index] = states.len();
+-            states.push(feature);
+-            masks.push(mask);
+-            if let Some(invisible_state) = invisible_state {
+-                invisible_states.push(invisible_state);
++            let (feature, mask) = encode(false);
++            unsafe {
++                std::ptr::copy_nonoverlapping(feature.as_ptr(), (states_ptr as *mut f32).add(main_slot * obs_stride), obs_stride);
++                std::ptr::copy_nonoverlapping(mask.as_ptr(), (masks_ptr as *mut bool).add(main_slot * ACTION_SPACE), ACTION_SPACE);
+             }
+         });
+ 
+@@ -572,6 +632,13 @@ impl BatchAgent for MortalBatchAgent {
+             _ => Event::None,
+         };
+ 
++        // Reject illegal model output before it can underflow a tile count and
++        // corrupt later SP recursion. Diagnostics must not mutate game state.
++        state.validate_reaction(&event).context("invalid model reaction")?;
++        if self.actions_only && !self.enable_rule_based_agari_guard {
++            return Ok(EventExt::no_meta(event));
++        }
++
+         let mut meta = self.gen_meta(state, action_idx);
+         let eval_time_ns = Instant::now()
+             .checked_duration_since(start)
+diff --git a/src/algo/shanten.rs b/src/algo/shanten.rs
+index 4d6a750..e67971f 100644
+--- a/src/algo/shanten.rs
++++ b/src/algo/shanten.rs
+@@ -3,54 +3,46 @@
+ //! Source: <https://github.com/tomohxx/shanten-number-calculator/>
+ 
+ use crate::tuz;
+-use std::io::prelude::*;
+-use std::sync::LazyLock;
+-
+-use flate2::read::GzDecoder;
+-
++// The binary is mapped read-only, so all worker processes share physical
++// pages and CPU cache lines rather than independently decompressing 20 MB.
+ const JIHAI_TABLE_SIZE: usize = 78_032;
+ const SUHAI_TABLE_SIZE: usize = 1_940_777;
+-
+-static JIHAI_TABLE: LazyLock<Vec<[u8; 10]>> = LazyLock::new(|| {
+-    read_table(
+-        include_bytes!("data/shanten_jihai.bin.gz"),
+-        JIHAI_TABLE_SIZE,
+-    )
+-});
+-static SUHAI_TABLE: LazyLock<Vec<[u8; 10]>> = LazyLock::new(|| {
+-    read_table(
+-        include_bytes!("data/shanten_suhai.bin.gz"),
+-        SUHAI_TABLE_SIZE,
+-    )
+-});
+-
+-fn read_table(gzipped: &[u8], length: usize) -> Vec<[u8; 10]> {
+-    let mut gz = GzDecoder::new(gzipped);
+-    let mut raw = vec![];
+-    gz.read_to_end(&mut raw).unwrap();
+-
+-    let mut ret = Vec::with_capacity(length);
+-    let mut entry = [0; 10];
+-    for (i, b) in raw.into_iter().enumerate() {
+-        entry[i * 2 % 10] = b & 0b1111;
+-        entry[i * 2 % 10 + 1] = (b >> 4) & 0b1111;
+-        if (i + 1) % 5 == 0 {
+-            ret.push(entry);
+-        }
++struct ReadOnlyTable(&'static [u8]);
++impl ReadOnlyTable {
++    fn len(&self) -> usize {
++        self.0.len() / 10
++    }
++    #[inline(always)]
++    fn get(&self, index: usize) -> Option<&[u8; 10]> {
++        self.0
++            .get(index.checked_mul(10)?..)?
++            .get(..10)?
++            .try_into()
++            .ok()
+     }
+-    assert_eq!(ret.len(), length);
+-
+-    ret
+ }
++static JIHAI_TABLE: ReadOnlyTable = ReadOnlyTable(include_bytes!(concat!(
++    env!("OUT_DIR"),
++    "/shanten_jihai.raw"
++)));
++static SUHAI_TABLE: ReadOnlyTable = ReadOnlyTable(include_bytes!(concat!(
++    env!("OUT_DIR"),
++    "/shanten_suhai.raw"
++)));
+ 
+ pub fn ensure_init() {
+     assert_eq!(JIHAI_TABLE.len(), JIHAI_TABLE_SIZE);
+     assert_eq!(SUHAI_TABLE.len(), SUHAI_TABLE_SIZE);
+ }
+ 
++#[inline(always)]
+ fn add_suhai(lhs: &mut [u8; 10], index: usize, m: usize) {
+     let tab = SUHAI_TABLE.get(index).copied().unwrap_or_default();
++    merge_groups(lhs, &tab, m);
++}
+ 
++#[inline(always)]
++fn merge_groups(lhs: &mut [u8; 10], tab: &[u8; 10], m: usize) {
+     for j in (5..=(5 + m)).rev() {
+         let mut sht = (lhs[j] + tab[0]).min(lhs[0] + tab[j]);
+         for k in 5..j {
+@@ -68,6 +60,7 @@ fn add_suhai(lhs: &mut [u8; 10], index: usize, m: usize) {
+     }
+ }
+ 
++#[inline(always)]
+ fn add_jihai(lhs: &mut [u8; 10], index: usize, m: usize) {
+     let tab = JIHAI_TABLE.get(index).copied().unwrap_or_default();
+ 
+@@ -86,7 +79,19 @@ fn sum_tiles(tiles: &[u8]) -> usize {
+ /// `len_div3` must be within [0, 4].
+ #[must_use]
+ pub fn calc_normal(tiles: &[u8; 34], len_div3: u8) -> i8 {
+-    let len_div3 = len_div3 as usize;
++    match len_div3 {
++        0 => calc_normal_fixed::<0>(tiles),
++        1 => calc_normal_fixed::<1>(tiles),
++        2 => calc_normal_fixed::<2>(tiles),
++        3 => calc_normal_fixed::<3>(tiles),
++        4 => calc_normal_fixed::<4>(tiles),
++        _ => panic!("invalid hand length"),
++    }
++}
++
++#[inline]
++fn calc_normal_fixed<const M: usize>(tiles: &[u8; 34]) -> i8 {
++    let len_div3 = M;
+ 
+     let mut ret = SUHAI_TABLE
+         .get(sum_tiles(&tiles[..9]))
+@@ -149,6 +154,59 @@ pub fn calc_all(tiles: &[u8; 34], len_div3: u8) -> i8 {
+     }
+ }
+ 
++/// Change exactly one tile. The other three groups share the same meld/pair
++/// allocation table for all neighbors in this suit.
++pub(crate) fn neighbors(hand: &[u8; 34], m: u8, discard: bool) -> [i8; 34] {
++    let mut result = [i8::MAX; 34];
++    let keys = std::array::from_fn::<_, 4, _>(|g| sum_tiles(&hand[g*9..(g*9+9).min(34)]));
++    let table = |g: usize, key| {
++        (if g == 3 { &JIHAI_TABLE } else { &SUHAI_TABLE }).get(key).copied().unwrap_or_default()
++    };
++    let groups = std::array::from_fn::<_, 4, _>(|g| table(g, keys[g]));
++    let pairs = hand.iter().filter(|&&v| v >= 2).count() as i8;
++    let kinds = hand.iter().filter(|&&v| v > 0).count() as i8;
++    let terminal = |i: usize| i >= 27 || i % 9 == 0 || i % 9 == 8;
++    let terminal_pairs = (0..34).filter(|&i| terminal(i) && hand[i] >= 2).count() as i8;
++    let terminal_kinds = (0..34).filter(|&i| terminal(i) && hand[i] > 0).count() as i8;
++    let m = usize::from(m);
++    for g in 0..4 {
++        let mut others = (0..4).filter(|&j| j != g);
++        let mut combined = groups[others.next().unwrap()];
++        for j in others {
++            merge_groups(&mut combined, &groups[j], m);
++        }
++        let mut weight = 1;
++        for i in (g*9..(g*9+9).min(34)).rev() {
++            let w = weight;
++            weight *= 5;
++            let old = hand[i];
++            if discard && old == 0 { continue; }
++            let (key, pair_delta, kind_delta) = if discard {
++                (keys[g] - w, -i8::from(old == 2), -i8::from(old == 1))
++            } else {
++                (keys[g] + w, i8::from(old == 1), i8::from(old == 0))
++            };
++            let changed = table(g, key);
++            let mut best = u8::MAX;
++            for k in 0..=m {
++                best = best.min(combined[k] + changed[5+m-k])
++                           .min(combined[5+k] + changed[m-k]);
++            }
++            let mut value = best as i8 - 1;
++            if !cfg!(feature="sp_reproduce_cpp_ver") && m == 4 && value > 0 {
++                value = value.min(6 - pairs - pair_delta + (7 - kinds - kind_delta).max(0));
++                if terminal(i) {
++                    value = value.min(13 - terminal_kinds - kind_delta - i8::from(terminal_pairs + pair_delta > 0));
++                } else {
++                    value = value.min(13 - terminal_kinds - i8::from(terminal_pairs > 0));
++                }
++            }
++            result[i] = value;
++        }
++    }
++    result
++}
++
+ #[cfg(test)]
+ mod test {
+     use super::*;
+@@ -200,3 +258,45 @@ mod test {
+         assert_eq!(calc_all(&tehai, 0), -1);
+     }
+ }
++
++#[cfg(test)]
++fn calc_normal_reference(tiles: &[u8; 34], len_div3: u8) -> i8 {
++    let len_div3 = len_div3 as usize;
++
++    let mut ret = SUHAI_TABLE
++        .get(sum_tiles(&tiles[..9]))
++        .copied()
++        .unwrap_or_default();
++    add_suhai(&mut ret, sum_tiles(&tiles[9..2 * 9]), len_div3);
++    add_suhai(&mut ret, sum_tiles(&tiles[2 * 9..3 * 9]), len_div3);
++    add_jihai(&mut ret, sum_tiles(&tiles[3 * 9..]), len_div3);
++
++    (ret[5 + len_div3] as i8) - 1
++}
++
++#[cfg(test)]
++mod specialization_regression {
++    use super::*;
++    #[test]
++    fn matches_dynamic_calculation_for_all_hand_lengths() {
++        let mut seed = 70943u64;
++        for m in 0..=4 {
++            for extra in 1..=2 {
++                for _ in 0..2000 {
++                    let mut tiles = [0u8; 34];
++                    for _ in 0..(m * 3 + extra) {
++                        loop {
++                            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
++                            let i = ((seed >> 32) % 34) as usize;
++                            if tiles[i] < 4 {
++                                tiles[i] += 1;
++                                break;
++                            }
++                        }
++                    }
++                    assert_eq!(calc_normal(&tiles, m), calc_normal_reference(&tiles, m));
++                }
++            }
++        }
++    }
++}
+diff --git a/src/algo/sp/calc.rs b/src/algo/sp/calc.rs
+index e3733ca..ca998cd 100644
+--- a/src/algo/sp/calc.rs
++++ b/src/algo/sp/calc.rs
+@@ -91,6 +91,16 @@ impl SPCalculator<'_> {
+         ensure!(cur_shanten >= 0, "can't calculate an agari hand");
+         ensure!(tsumos_left >= 1, "need at least one more tsumo");
+         ensure!(tsumos_left <= MAX_TSUMOS_LEFT as u8);
++        // Reach/kan transitions can temporarily retain a 3n+2 hand while
++        // can_discard is false. Feeding that into draw() creates a 15-tile
++        // hand. Reject inconsistent inputs before entering the recursion;
++        // observation encoding already handles unavailable SP tables.
++        ensure!(self.tehai_len_div3 <= 4, "invalid concealed meld count");
++        let expected = usize::from(self.tehai_len_div3) * 3 + 1 + usize::from(can_discard);
++        ensure!(init_state.tehai.iter().map(|&n| usize::from(n)).sum::<usize>() == expected,
++                "SP hand size does not match can_discard");
++        ensure!(init_state.tehai.iter().zip(init_state.tiles_seen).all(|(&h, s)| h <= s && s <= 4),
++                "invalid SP tile conservation");
+ 
+         #[cfg(feature = "sp_reproduce_cpp_ver")]
+         let max_tsumo = if can_discard { 17 } else { 18 };
+@@ -802,6 +812,8 @@ mod test {
+             tiles_seen,
+             akas_seen: [false; 3],
+         };
++        // A transient 14-tile non-discard state must not recurse into 15 tiles.
++        assert!(calc.calc(state.clone(), false, 8, 2).is_err());
+         let can_discard = true;
+         let tsumos_left = 8;
+         let cur_shanten = CALC_SHANTEN_FN(&tehai, calc.tehai_len_div3);
+diff --git a/src/algo/sp/candidate.rs b/src/algo/sp/candidate.rs
+index 3088aae..d852b2e 100644
+--- a/src/algo/sp/candidate.rs
++++ b/src/algo/sp/candidate.rs
+@@ -139,9 +139,9 @@ impl Candidate {
+         if can_discard {
+             vec![
+                 self.tile.to_string(),
+-                format!("{:.03}", self.exp_values[0]),
+-                format!("{:.03}", self.win_probs[0] * 100.),
+-                format!("{:.03}", self.tenpai_probs[0] * 100.),
++                format!("{:.03}", self.exp_values.first().copied().unwrap_or_default()),
++                format!("{:.03}", self.win_probs.first().copied().unwrap_or_default() * 100.),
++                format!("{:.03}", self.tenpai_probs.first().copied().unwrap_or_default() * 100.),
+                 if self.shanten_down { "Yes" } else { "No" }.to_owned(),
+                 self.required_tiles.len().to_string(),
+                 self.num_required_tiles.to_string(),
+@@ -149,9 +149,9 @@ impl Candidate {
+             ]
+         } else {
+             vec![
+-                format!("{:.03}", self.exp_values[0]),
+-                format!("{:.03}", self.win_probs[0] * 100.),
+-                format!("{:.03}", self.tenpai_probs[0] * 100.),
++                format!("{:.03}", self.exp_values.first().copied().unwrap_or_default()),
++                format!("{:.03}", self.win_probs.first().copied().unwrap_or_default() * 100.),
++                format!("{:.03}", self.tenpai_probs.first().copied().unwrap_or_default() * 100.),
+                 self.required_tiles.len().to_string(),
+                 self.num_required_tiles.to_string(),
+                 required_tiles,
+@@ -180,3 +180,15 @@ impl Candidate {
+         self
+     }
+ }
++
++#[cfg(test)]
++mod diagnostic_tests {
++    use super::*;
++    #[test]
++    fn high_shanten_csv_has_no_probability_horizon() {
++        let c = Candidate::from(RawCandidate::default());
++        assert_eq!(c.csv_row(true).len(), Candidate::csv_header(true).len());
++        assert_eq!(c.csv_row(false).len(), Candidate::csv_header(false).len());
++        assert_eq!(c.csv_row(true)[1], "0.000");
++    }
++}
+diff --git a/src/algo/sp/mod.rs b/src/algo/sp/mod.rs
+index 616fc7a..500ac97 100644
+--- a/src/algo/sp/mod.rs
++++ b/src/algo/sp/mod.rs
+@@ -31,7 +31,7 @@ mod tile;
+ 
+ pub use calc::SPCalculator;
+ pub use candidate::{Candidate, CandidateColumn};
+-pub use state::InitState;
++pub use state::{InitState, hand_cache_clear, hand_cache_stats};
+ pub use tile::RequiredTile;
+ 
+ #[cfg(feature = "sp_reproduce_cpp_ver")]
+diff --git a/src/algo/sp/state.rs b/src/algo/sp/state.rs
+index fee0378..f58425c 100644
+--- a/src/algo/sp/state.rs
++++ b/src/algo/sp/state.rs
+@@ -103,6 +103,7 @@ impl State {
+     ) -> ArrayVec<[DiscardTile; 14]> {
+         let mut discard_tiles = ArrayVec::default();
+ 
++        let cached = neighbor_shanten(&self.tehai, tehai_len_div3, true);
+         let mut tehai = self.tehai;
+         for tid in 0..34 {
+             if tehai[tid] == 0 {
+@@ -110,7 +111,10 @@ impl State {
+             }
+ 
+             tehai[tid] -= 1;
+-            let shanten_after = CALC_SHANTEN_FN(&tehai, tehai_len_div3);
++            let shanten_after = cached
++                .as_ref()
++                .map(|values| values[tid])
++                .unwrap_or_else(|| CALC_SHANTEN_FN(&tehai, tehai_len_div3));
+             tehai[tid] += 1;
+ 
+             let shanten_diff = shanten_after - shanten;
+@@ -135,6 +139,7 @@ impl State {
+     ) -> ArrayVec<[DrawTile; 37]> {
+         let mut draw_tiles = ArrayVec::default();
+ 
++        let cached = neighbor_shanten(&self.tehai, tehai_len_div3, false);
+         let mut tehai = self.tehai;
+         for (tid, &count) in self.tiles_in_wall.iter().enumerate() {
+             if count == 0 {
+@@ -142,7 +147,10 @@ impl State {
+             }
+ 
+             tehai[tid] += 1;
+-            let shanten_after = CALC_SHANTEN_FN(&tehai, tehai_len_div3);
++            let shanten_after = cached
++                .as_ref()
++                .map(|values| values[tid])
++                .unwrap_or_else(|| CALC_SHANTEN_FN(&tehai, tehai_len_div3));
+             tehai[tid] -= 1;
+ 
+             let shanten_diff = shanten_after - shanten;
+@@ -175,6 +183,7 @@ impl State {
+     }
+ 
+     pub(super) fn get_required_tiles(&self, tehai_len_div3: u8) -> ArrayVec<[RequiredTile; 34]> {
++        let cached = neighbor_shanten(&self.tehai, tehai_len_div3, false);
+         let mut tehai = self.tehai;
+ 
+         let shanten = CALC_SHANTEN_FN(&tehai, tehai_len_div3);
+@@ -186,7 +195,10 @@ impl State {
+             }
+ 
+             tehai[tid] += 1;
+-            let shanten_after = CALC_SHANTEN_FN(&tehai, tehai_len_div3);
++            let shanten_after = cached
++                .as_ref()
++                .map(|values| values[tid])
++                .unwrap_or_else(|| CALC_SHANTEN_FN(&tehai, tehai_len_div3));
+             tehai[tid] -= 1;
+ 
+             if shanten_after < shanten {
+@@ -204,3 +216,136 @@ impl State {
+         self.tiles_in_wall.iter().sum()
+     }
+ }
++
++static HAND_CACHE_SIZE: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
++    let n = std::env::var("MJ_HAND_ANALYSIS_CACHE")
++        .ok()
++        .and_then(|v| v.parse().ok())
++        .unwrap_or(0usize);
++    assert!(n == 0 || (n.is_power_of_two() && n <= 65536));
++    n
++});
++#[derive(Clone, Copy)]
++struct HandEntry {
++    hand: [u8; 34],
++    len: u8,
++    discard: bool,
++    values: [i8; 34],
++    valid: bool,
++}
++impl Default for HandEntry {
++    fn default() -> Self {
++        Self {
++            hand: [0; 34],
++            len: 0,
++            discard: false,
++            values: [0; 34],
++            valid: false,
++        }
++    }
++}
++#[derive(Default)]
++struct HandCache {
++    entries: Vec<HandEntry>,
++    hits: u64,
++    misses: u64,
++}
++thread_local! {static HAND_CACHE:std::cell::RefCell<HandCache>=std::cell::RefCell::new(HandCache::default());}
++fn neighbor_shanten(hand: &[u8; 34], len: u8, discard: bool) -> Option<[i8; 34]> {
++    use std::hash::Hasher;
++    let size = *HAND_CACHE_SIZE;
++    if size == 0 {
++        return None;
++    }
++    let mut hash = ahash::AHasher::default();
++    hash.write(hand);
++    hash.write_u8(len);
++    hash.write_u8(discard as u8);
++    let index = hash.finish() as usize & (size - 1);
++    Some(HAND_CACHE.with(|cache| {
++        let mut cache = cache.borrow_mut();
++        if cache.entries.is_empty() {
++            cache.entries = vec![HandEntry::default(); size];
++        }
++        let entry = cache.entries[index];
++        if entry.valid && entry.len == len && entry.discard == discard && entry.hand == *hand {
++            cache.hits += 1;
++            return entry.values;
++        }
++        let values = crate::algo::shanten::neighbors(hand, len, discard);
++        cache.entries[index] = HandEntry {
++            hand: *hand,
++            len,
++            discard,
++            values,
++            valid: true,
++        };
++        cache.misses += 1;
++        values
++    }))
++}
++pub fn hand_cache_stats() -> (u64, u64, usize) {
++    let mut stats = rayon::broadcast(|_| {
++        HAND_CACHE.with(|c| {
++            let c = c.borrow();
++            (c.hits, c.misses)
++        })
++    });
++    stats.push(HAND_CACHE.with(|c| {
++        let c = c.borrow();
++        (c.hits, c.misses)
++    }));
++    (
++        stats.iter().map(|x| x.0).sum(),
++        stats.iter().map(|x| x.1).sum(),
++        *HAND_CACHE_SIZE,
++    )
++}
++pub fn hand_cache_clear() {
++    rayon::broadcast(|_| HAND_CACHE.with(|c| *c.borrow_mut() = HandCache::default()));
++    HAND_CACHE.with(|c| *c.borrow_mut() = HandCache::default());
++}
++#[cfg(test)]
++mod hand_analysis_tests {
++    use super::*;
++    #[test]
++    fn cached_neighbors_match_direct_calculation() {
++        if *HAND_CACHE_SIZE == 0 {
++            assert!(neighbor_shanten(&[0; 34], 0, false).is_none());
++            return;
++        }
++        let mut seed = 73527u64;
++        for m in 0..=4 {
++            for _ in 0..1000 {
++                let mut hand = [0u8; 34];
++                for _ in 0..(m * 3 + 2) {
++                    loop {
++                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
++                        let i = ((seed >> 32) % 34) as usize;
++                        if hand[i] < 4 {
++                            hand[i] += 1;
++                            break;
++                        }
++                    }
++                }
++                for discard in [false, true] {
++                    let actual = neighbor_shanten(&hand, m, discard).unwrap();
++                    assert_eq!(actual, neighbor_shanten(&hand, m, discard).unwrap());
++                    for i in 0..34 {
++                        if discard && hand[i] == 0 {
++                            assert_eq!(actual[i], i8::MAX);
++                            continue;
++                        }
++                        let mut next = hand;
++                        if discard {
++                            next[i] -= 1;
++                        } else {
++                            next[i] += 1;
++                        }
++                        assert_eq!(actual[i], CALC_SHANTEN_FN(&next, m));
++                    }
++                }
++            }
++        }
++    }
++}
+diff --git a/src/arena/board.rs b/src/arena/board.rs
+index 5c52ab9..1fef0f5 100644
+--- a/src/arena/board.rs
++++ b/src/arena/board.rs
+@@ -9,7 +9,7 @@ use crate::{matches_tu8, must_tile, t, tu8};
+ use std::convert::TryInto;
+ use std::{array, mem};
+ 
+-use anyhow::{Context, Result, bail};
++use anyhow::{Context, Result, bail, ensure};
+ use derivative::Derivative;
+ use ndarray::prelude::*;
+ use rand::prelude::*;
+@@ -26,7 +26,7 @@ use tinyvec::ArrayVec;
+ /// 1. No triple-ron ryukyoku.
+ /// 2. Tenhou (the yaku) and chihou do not accumulate with other yakus; they are
+ ///    always 1x yakuman.
+-#[derive(Debug, Default)]
++#[derive(Debug, Default, Clone)]
+ pub struct Board {
+     /// Counts from 0
+     pub kyoku: u8,
+@@ -47,7 +47,7 @@ pub struct Board {
+     pub ura_indicators: Vec<Tile>,
+ }
+ 
+-#[derive(Derivative)]
++#[derive(Clone, Derivative)]
+ #[derivative(Default)]
+ pub struct BoardState {
+     board: Board,
+@@ -82,8 +82,32 @@ pub struct BoardState {
+ 
+     // For oracle_obs only
+     dora_indicators_full: Vec<Tile>,
++
++    /// 分座位摸牌流（DannyMaque 补丁，见 `draw_live`）。`live[j]` 是活牌山按无鸣牌时的自然摸牌顺序的第 j 张，
++    /// `drawn[j]` 表示已经摸走；`streams[s]` 是座位 s 自己的流里还没摸的自然位置（栈顶是下一张），
++    /// `pool` 是最后 POOL_SIZE 张公共池（栈顶是下一张）。haipai 时由 `board.yama` 建立。
++    live: Vec<Tile>,
++    drawn: Vec<bool>,
++    streams: [Vec<usize>; 4],
++    pool: Vec<usize>,
++
++    /// 推演模式（DannyMaque 补丁 3，见 `sim.rs`）：Some 时活牌山的摸牌不走分座位流，而是先按原牌谱的顺序摸
++    /// `prefix`，之后每家从自己的 `streams[座位]`（重新洗过的未见牌）里摸。
++    sim_draws: Option<SimDraws>,
++}
++
++/// 推演模式的活牌山（见 `sim.rs`）。
++#[derive(Debug, Default, Clone)]
++pub struct SimDraws {
++    /// 决策点之前原牌谱里的活牌山摸牌，按发生顺序
++    pub prefix: std::collections::VecDeque<Tile>,
++    /// 决策点之后：座位 s 的摸牌从 `streams[s]` 的栈顶取；空了从下家起取别家的
++    pub streams: [Vec<Tile>; 4],
+ }
+ 
++/// 活牌山 70 张里，最后这么多张（自然顺序的第 58..70 张，即每家无鸣牌时的最后 3 张）是公共池。
++pub const POOL_SIZE: usize = 12;
++
+ pub struct AgentContext<'a> {
+     pub player_states: &'a [PlayerState; 4],
+     pub log: &'a [EventExt],
+@@ -134,6 +158,13 @@ impl Board {
+             ..Default::default()
+         }
+     }
++
++    /// 推演用（`sim.rs`）：活牌山的摸牌换成 `sim` 给定的顺序，其余（配牌、岭上、宝牌与里宝指示牌、点数）照 `self`。
++    pub fn into_sim_state(self, sim: SimDraws) -> BoardState {
++        let mut s = self.into_state();
++        s.sim_draws = Some(sim);
++        s
++    }
+ }
+ 
+ impl BoardState {
+@@ -222,11 +253,8 @@ impl BoardState {
+         self.broadcast(&start_kyoku);
+         self.add_log_no_meta(start_kyoku);
+ 
+-        let tile = self
+-            .board
+-            .yama
+-            .pop()
+-            .context("invalid yama: empty at init")?;
++        self.init_draw_streams()?;
++        let tile = self.draw_live(self.oya)?;
+         self.tiles_left -= 1;
+         let first_tsumo = Event::Tsumo {
+             actor: self.oya,
+@@ -238,6 +266,54 @@ impl BoardState {
+         Ok(())
+     }
+ 
++    /// 由 `board.yama`（栈，pop 出来的是下一张）建立分座位摸牌流。
++    ///
++    /// 活牌山按无鸣牌时的自然顺序编号 j = 0..70（j = 0 是庄家的第一摸），自然归属是座位 (oya + j) % 4。
++    /// 前 70 − POOL_SIZE 张按自然归属分成四条流（庄家起 15/15/14/14 张），最后 POOL_SIZE 张是公共池。
++    /// 第 p 家摸牌时取自己流里的下一张；自己的流空了就从公共池按顺序取；公共池也空了（极少见）就从
++    /// 下家起依次取别家流里的下一张。
++    ///
++    /// 选哪个位置只取决于已经发生的事（谁在摸、各家摸过几次），不看还没翻开的牌，而牌山是均匀随机排列，
++    /// 所以每次摸到的牌仍是剩余未见牌里的均匀抽样：单局的分布与原规则相同。没有鸣牌的局摸牌顺序与原规则
++    /// 完全一样。改变的只是配对评估里两局之间的相关：一边鸣牌、另一边没鸣，之后各家摸到的牌仍基本相同。
++    fn init_draw_streams(&mut self) -> Result<()> {
++        let n = self.board.yama.len();
++        ensure!(n == 70, "invalid yama: expected 70 live tiles, got {n}");
++        self.live = self.board.yama.iter().rev().copied().collect();
++        self.drawn = vec![false; n];
++        let split = n - POOL_SIZE;
++        for s in &mut self.streams {
++            s.clear();
++        }
++        for j in (0..split).rev() {
++            self.streams[((self.oya as usize) + j) % 4].push(j);
++        }
++        self.pool = (split..n).rev().collect();
++        Ok(())
++    }
++
++    /// 座位 actor 从活牌山摸一张（岭上牌不走这里），见 `init_draw_streams`。
++    fn draw_live(&mut self, actor: u8) -> Result<Tile> {
++        let a = actor as usize;
++        if let Some(sim) = &mut self.sim_draws {
++            return sim
++                .prefix
++                .pop_front()
++                .or_else(|| sim.streams[a].pop())
++                .or_else(|| (1..4).find_map(|k| sim.streams[(a + k) % 4].pop()))
++                .context("live wall exhausted");
++        }
++        let j = self.streams[a]
++            .pop()
++            .or_else(|| self.pool.pop())
++            .or_else(|| (1..4).find_map(|k| self.streams[(a + k) % 4].pop()))
++            .context("live wall exhausted")?;
++        self.drawn[j] = true;
++        // board.yama 只给 encode_oracle_obs 用：保持为“还没摸的活牌，按自然顺序”的栈
++        self.board.yama = (0..self.live.len()).rev().filter(|&i| !self.drawn[i]).map(|i| self.live[i]).collect();
++        Ok(self.live[j])
++    }
++
+     fn exhaustive_ryukyoku(&mut self) {
+         let mut deltas = [0; 4];
+         self.can_renchan = self.player_states[self.oya as usize].shanten() == 0;
+@@ -566,7 +642,7 @@ impl BoardState {
+                         .pop()
+                         .context("illegal kan: already 4 kans and this is the 5th")?
+                 } else {
+-                    self.board.yama.pop().with_context(|| {
++                    self.draw_live(self.tsumo_actor).with_context(|| {
+                         format!("tiles left > 0 ({}) but yama is empty", self.tiles_left)
+                     })?
+                 };
+@@ -782,6 +858,123 @@ impl BoardState {
+         assert_eq!(idx, shape.0);
+         arr.build()
+     }
++
++    /// 51 行特权手牌编码（DannyMaque 补丁 6）：与 `mjvalue_rs::game::encode_oracle` 逐元素一致。
++    /// 只编码三家对手的手牌、赤宝、向听（含 `shanten().max(0)` 与 `.min(6)` 保护）、听牌与振听，
++    /// 不含活牌山、岭上牌、宝牌与里宝指示牌（行 51..217），避免泄露未来摸牌顺序。
++    #[must_use]
++    pub fn encode_priv_51(&self, seat: u8) -> Array2<f32> {
++        let mut arr = Simple2DArray::<34, f32>::new(51);
++        let mut idx = 0usize;
++
++        for k in 1..4u8 {
++            let state = &self.player_states[((seat + k) % 4) as usize];
++            state
++                .tehai()
++                .iter()
++                .enumerate()
++                .filter(|&(_, &count)| count > 0)
++                .for_each(|(tile_id, &count)| {
++                    arr.assign_rows(idx, tile_id, count as usize, 1.);
++                });
++            idx += 4;
++
++            state
++                .akas_in_hand()
++                .iter()
++                .enumerate()
++                .filter(|&(_, &has_it)| has_it)
++                .for_each(|(i, _)| arr.fill(idx + i, 1.));
++            idx += 3;
++
++            // 和了形（-1）按 0 向听处理，避免越界（与 mjvalue_rs 保持一致）
++            let n = state.shanten().max(0) as usize;
++            arr.fill(idx + n.min(6), 1.);
++            idx += 7;
++
++            let v = n as f32 / 6.;
++            arr.fill(idx, v);
++            idx += 1;
++
++            state
++                .waits()
++                .iter()
++                .enumerate()
++                .filter(|&(_, &c)| c)
++                .for_each(|(t, _)| arr.assign(idx, t, 1.));
++            idx += 1;
++
++            if state.at_furiten() {
++                arr.fill(idx, 1.);
++            }
++            idx += 1;
++        }
++
++        debug_assert_eq!(idx, 51);
++        arr.build()
++    }
++
++    /// 用种子重洗未见牌（`rest` 为 `Tile::as_u8()` 切片），替换推演模式下克隆前缀后的剩余活牌山流、
++    /// 剩余岭上牌、未翻开宝牌指示牌与里宝牌指示牌。与 `sim.rs` 原 `build_job` 的公共随机数洗牌完全一致。
++    pub fn set_sim_unseen(&mut self, rest: &[u8], seed: u64) {
++        let mut tiles: Vec<Tile> = rest.iter().map(|&u| Tile::new_unchecked(u)).collect();
++        tiles.sort_unstable_by_key(|t| t.as_u8());
++        let mut rng = ChaCha12Rng::seed_from_u64(seed);
++        tiles.shuffle(&mut rng);
++
++        let n_rinshan = self.board.rinshan.len();
++        let n_dora = self.board.dora_indicators.len();
++        let n_ura = 5usize;
++        let n_live = tiles
++            .len()
++            .checked_sub(n_rinshan + n_dora + n_ura)
++            .expect("set_sim_unseen: rest too short for remaining rinshan/dora/ura");
++
++        let mut it = tiles.into_iter();
++        let live_rest: Vec<Tile> = it.by_ref().take(n_live).collect();
++        let rinshan_rest: Vec<Tile> = it.by_ref().take(n_rinshan).collect();
++        let dora_rest: Vec<Tile> = it.by_ref().take(n_dora).collect();
++        let ura: Vec<Tile> = it.collect();
++
++        let mut streams: [Vec<Tile>; 4] = Default::default();
++        for (i, &t) in live_rest.iter().enumerate() {
++            streams[i % 4].push(t);
++        }
++        for s in &mut streams {
++            s.reverse();
++        }
++
++        self.board.rinshan = rinshan_rest.iter().rev().copied().collect();
++        self.board.dora_indicators = dora_rest.iter().rev().copied().collect();
++        self.board.ura_indicators = ura;
++        if self.dora_indicators_full.len() >= n_dora {
++            for (dst, &src) in self.dora_indicators_full[..n_dora]
++                .iter_mut()
++                .zip(dora_rest.iter().rev())
++            {
++                *dst = src;
++            }
++        }
++        self.sim_draws = Some(SimDraws {
++            prefix: std::collections::VecDeque::new(),
++            streams,
++        });
++    }
++
++    #[inline]
++    pub(super) fn sim_prefix_is_empty(&self) -> bool {
++        self.sim_draws.as_ref().is_some_and(|s| s.prefix.is_empty())
++    }
++
++    #[inline]
++    pub(super) fn remaining_rinshan(&self) -> usize {
++        self.board.rinshan.len()
++    }
++
++    #[inline]
++    pub(super) fn remaining_dora(&self) -> usize {
++        self.board.dora_indicators.len()
++    }
+ }
+ 
+ #[rustfmt::skip]
+@@ -824,3 +1017,65 @@ const UNSHUFFLED: [Tile; 136] = [
+     t!(F), t!(F), t!(F), t!(F),
+     t!(C), t!(C), t!(C), t!(C),
+ ];
++
++#[cfg(test)]
++mod draw_stream_test {
++    use super::*;
++
++    fn state_with_yama(kyoku: u8) -> (BoardState, Vec<Tile>) {
++        let mut b = Board { kyoku, ..Default::default() };
++        b.init_from_seed((12345, 678));
++        let natural: Vec<Tile> = b.yama.iter().rev().copied().collect();
++        let mut s = b.into_state();
++        s.init_draw_streams().unwrap();
++        (s, natural)
++    }
++
++    #[test]
++    fn no_calls_matches_original_order() {
++        for kyoku in 0..4 {
++            let (mut s, natural) = state_with_yama(kyoku);
++            let oya = s.oya;
++            for (j, &t) in natural.iter().enumerate() {
++                let actor = (oya + j as u8) % 4;
++                assert_eq!(s.draw_live(actor).unwrap(), t, "kyoku {kyoku} draw {j}");
++            }
++            assert!(s.board.yama.is_empty());
++        }
++    }
++
++    #[test]
++    fn calls_keep_per_seat_streams() {
++        let (mut s, natural) = state_with_yama(0);
++        // 座位 0 是庄家。第一巡：0 摸、1 摸；之后 3 碰了 1 的牌（2 被跳过），3 不摸牌，下一个摸牌的是 0
++        assert_eq!(s.draw_live(0).unwrap(), natural[0]);
++        assert_eq!(s.draw_live(1).unwrap(), natural[1]);
++        // 原规则下 0 会摸到 natural[2]；分座位摸牌流下 0 摸自己流里的第二张 natural[4]
++        assert_eq!(s.draw_live(0).unwrap(), natural[4]);
++        assert_eq!(s.draw_live(1).unwrap(), natural[5]);
++        assert_eq!(s.draw_live(2).unwrap(), natural[2]);
++        assert_eq!(s.draw_live(3).unwrap(), natural[3]);
++    }
++
++    #[test]
++    fn pool_then_other_streams() {
++        let (mut s, natural) = state_with_yama(0);
++        // 座位 0 一直摸：先摸完自己的 15 张，再按顺序摸公共池 12 张，然后从下家（1）的流里摸
++        let mut got = vec![];
++        for _ in 0..(15 + 12 + 1) {
++            got.push(s.draw_live(0).unwrap());
++        }
++        let own: Vec<Tile> = (0..58).step_by(4).map(|j| natural[j]).collect();
++        assert_eq!(&got[..15], &own[..]);
++        assert_eq!(&got[15..27], &natural[58..70]);
++        assert_eq!(got[27], natural[1]);
++        // 剩下的牌加上已摸的牌，正好是整副活牌山
++        let mut all: Vec<Tile> = got.clone();
++        all.extend(s.board.yama.iter().copied());
++        let mut a: Vec<u8> = all.iter().map(|t| t.as_u8()).collect();
++        let mut b: Vec<u8> = natural.iter().map(|t| t.as_u8()).collect();
++        a.sort_unstable();
++        b.sort_unstable();
++        assert_eq!(a, b);
++    }
++}
+diff --git a/src/arena/mod.rs b/src/arena/mod.rs
+index 880cf87..edfe53f 100644
+--- a/src/arena/mod.rs
++++ b/src/arena/mod.rs
+@@ -2,6 +2,8 @@ mod board;
+ mod game;
+ mod one_vs_three;
+ mod result;
++mod sim;
++mod table;
+ mod two_vs_two;
+ 
+ pub use board::Board;
+@@ -9,6 +11,8 @@ pub use result::GameResult;
+ 
+ use crate::py_helper::add_submodule;
+ use one_vs_three::OneVsThree;
++use sim::{KyokuSim, PrefixCache};
++use table::Table;
+ use two_vs_two::TwoVsTwo;
+ 
+ use pyo3::prelude::*;
+@@ -21,5 +25,8 @@ pub(crate) fn register_module(
+     let m = PyModule::new(py, "arena")?;
+     m.add_class::<OneVsThree>()?;
+     m.add_class::<TwoVsTwo>()?;
++    m.add_class::<Table>()?;
++    m.add_class::<KyokuSim>()?;
++    m.add_class::<PrefixCache>()?;
+     add_submodule(py, prefix, super_mod, &m)
+ }
+diff --git a/src/arena/one_vs_three.rs b/src/arena/one_vs_three.rs
+index d7551e6..feb02e9 100644
+--- a/src/arena/one_vs_three.rs
++++ b/src/arena/one_vs_three.rs
+@@ -216,7 +216,7 @@ impl OneVsThree {
+                         .collect();
+ 
+                     let log = game_result.dump_json_log()?;
+-                    let mut comp = GzEncoder::new(log.as_bytes(), Compression::best());
++                    let mut comp = GzEncoder::new(log.as_bytes(), Compression::fast());
+                     let mut f = File::create(filename)?;
+                     io::copy(&mut comp, &mut f)?;
+ 
+diff --git a/src/arena/sim.rs b/src/arena/sim.rs
+new file mode 100644
+index 0000000..adf790a
+--- /dev/null
++++ b/src/arena/sim.rs
+@@ -0,0 +1,1403 @@
++//! 从牌谱的某个决策点起推演到本局结束或截断叶节点（DannyMaque 补丁 3 & 补丁 6）。Python 里是
++//! `libriichi.arena.KyokuSim` 与 `libriichi.arena.PrefixCache`。
++//!
++//! 一个推演任务：一局牌谱从 `start_kyoku` 到决策点之前的事件、决策者座位、候选动作（46 维动作空间的下标）、
++//! 洗牌种子、四个座位各用哪个引擎。
++//!
++//! 1. 用原牌谱的配牌、点数、场次建一局；决策点之前的摸牌、岭上牌、翻开的宝牌指示牌都按原牌谱给出，
++//!    各家的动作（打牌、鸣牌、杠、立直）按原牌谱强制执行，不问引擎；
++//! 2. 到决策点时核对：这一局到此为止的事件与原牌谱逐个相同，决策者确实可以行动；
++//! 3. 决策者执行候选动作；同一时刻能行动的其他家由各自的引擎决定；
++//! 4. 之后由引擎打到本局结束（或 `max_turns > 0` 时在决策者到达 `at_turn - root_turn >= max_turns`
++//!    的有效决策点截断，导出 `leaf_obs [1012, 34]` 与 `leaf_priv51 [51, 34]`）。没见过的牌
++//!    （活牌山余下的牌、岭上牌、未翻开的宝牌与里宝指示牌）用种子重新洗：四家手牌保持真实，
++//!    所以这是"全知视角减去牌山顺序"下的推演，和全局场况模型 V_g 的信息集合相同。
++//!    活牌山余下的牌按座位分成四条流（同 `board.rs` 的分座位摸牌），同一种子下各候选动作之后每家摸到的牌基本相同，
++//!    候选之间的比较里摸牌运气大部分抵消（公共随机数）。
++//!
++//! 补丁 6：支持 `PrefixCache`（一次 JSON 解析 + 前缀回放，跨候选 / 跨种子 / 跨两阶段 Sequential Halving 零重复解析），
++//! 并在 `KyokuSim.run` 内部也按 `(lines, seat)` 去重克隆前缀；新增 `KyokuSim.run_truncated` 支持同批混合截断推演与整局锚点推演。
++
++use super::board::{Board, BoardState, Poll, SimDraws};
++use super::game::Index;
++use crate::agent::{BatchAgent, new_py_agent};
++use crate::mjai::{Event, EventExt};
++use crate::state::PlayerState;
++use crate::tile::Tile;
++use crate::{must_tile, t, tu8};
++use std::collections::VecDeque;
++use std::mem;
++use std::sync::Arc;
++
++use ahash::AHashMap;
++use anyhow::{Context, Result, bail, ensure};
++use numpy::{PyArray1, PyArrayMethods};
++use pyo3::prelude::*;
++use pyo3::types::{PyDict, PyList};
++use rayon::prelude::*;
++
++const OBS_V4_CHANNELS: usize = 1012;
++const PRIV51_ROWS: usize = 51;
++const OBS_TILES: usize = 34;
++
++/// 一个任务的输入：(本局事件 JSON 行，从 start_kyoku 到决策点之前；决策者座位；候选动作，-1 = 由决策者的引擎决定；
++/// 洗牌种子；四个座位的引擎下标)
++type JobInput = (Vec<String>, u8, i32, u64, [usize; 4]);
++
++/// 一个任务的输出：(错误信息，空串 = 成功；本局结束后四家点数；剩余供托；有人和了；可以连庄；途中流局；
++/// 决策点之后各家由引擎做出的决策次数)
++type JobOutput = (String, [i32; 4], u8, bool, bool, bool, u32);
++
++/// 截断推演的任务输入：(prefix_id, forced_action, seed, eidx, max_turns)。
++/// `forced_action == -1` 表示由决策者的引擎自行决定；`max_turns == 0` 表示打完本局（整局锚点）。
++type TruncJobInput = (usize, i32, u64, [usize; 4], u32);
++
++#[derive(PartialEq, Eq)]
++enum Phase {
++    Prefix,
++    Free,
++    Done,
++}
++
++/// 缓存的前缀状态：已完成 JSON 解析、前缀回放、事件核对与 `can_act()` 检查。
++struct PreparedPrefix {
++    board: BoardState,
++    /// 已排序的未见牌（`Tile::as_u8()`），供 `BoardState::set_sim_unseen` 按种子重洗
++    rest: Vec<u8>,
++    decision_seat: u8,
++    root_turn: u8,
++    valid: bool,
++    error: Option<String>,
++}
++
++impl PreparedPrefix {
++    fn invalid(decision_seat: u8, msg: String) -> Self {
++        Self {
++            board: BoardState::default(),
++            rest: Vec::new(),
++            decision_seat,
++            root_turn: 0,
++            valid: false,
++            error: Some(msg),
++        }
++    }
++}
++
++struct Job {
++    board: BoardState,
++    decision_seat: u8,
++    candidate: i32,
++    root_turn: u8,
++    max_turns: u32,
++    indexes: [Index; 4],
++    last_reactions: [EventExt; 4],
++    /// 本步由引擎给出动作的座位
++    from_agent: [bool; 4],
++    phase: Phase,
++    truncated: bool,
++    error: String,
++    free_decisions: u32,
++}
++
++struct TruncOutcome {
++    ok: bool,
++    truncated: bool,
++    leaf_idx: i32,
++    turns: u32,
++    scores: [i32; 4],
++    kyotaku_left: u8,
++    has_hora: bool,
++    can_renchan: bool,
++    has_abortive_ryukyoku: bool,
++    free_decisions: u32,
++    error: Option<String>,
++}
++
++impl Job {
++    fn from_prefix(
++        prefix: &PreparedPrefix,
++        candidate: i32,
++        seed: u64,
++        indexes: [Index; 4],
++        max_turns: u32,
++    ) -> Self {
++        if !prefix.valid {
++            return Self::failed(
++                prefix.decision_seat,
++                indexes,
++                prefix
++                    .error
++                    .clone()
++                    .unwrap_or_else(|| "无效的前缀状态".to_owned()),
++            );
++        }
++        let mut board = prefix.board.clone();
++        board.set_sim_unseen(&prefix.rest, seed);
++        Self {
++            board,
++            decision_seat: prefix.decision_seat,
++            candidate,
++            root_turn: prefix.root_turn,
++            max_turns,
++            indexes,
++            last_reactions: Default::default(),
++            from_agent: [false; 4],
++            phase: Phase::Prefix,
++            truncated: false,
++            error: String::new(),
++            free_decisions: 0,
++        }
++    }
++
++    fn failed(decision_seat: u8, indexes: [Index; 4], msg: String) -> Self {
++        Self {
++            board: BoardState::default(),
++            decision_seat,
++            candidate: -1,
++            root_turn: 0,
++            max_turns: 0,
++            indexes,
++            last_reactions: Default::default(),
++            from_agent: [false; 4],
++            phase: Phase::Done,
++            truncated: false,
++            error: msg,
++            free_decisions: 0,
++        }
++    }
++
++    fn fail(&mut self, msg: String) {
++        self.error = msg;
++        self.phase = Phase::Done;
++    }
++
++    fn poll(&mut self, agents: &mut [Box<dyn BatchAgent>]) -> Result<()> {
++        if self.phase == Phase::Done {
++            return Ok(());
++        }
++        if self.phase == Phase::Free {
++            let reactions = mem::take(&mut self.last_reactions);
++            self.from_agent = [false; 4];
++            let poll = match self.board.poll(reactions) {
++                Ok(p) => p,
++                Err(e) => {
++                    self.fail(format!("{e:#}"));
++                    return Ok(());
++                }
++            };
++            if let Poll::End = poll {
++                self.phase = Phase::Done;
++                for idx in &self.indexes {
++                    agents[idx.agent_idx].end_kyoku(idx.player_id_idx)?;
++                }
++                return Ok(());
++            }
++            if self.max_turns > 0 {
++                let seat = self.decision_seat as usize;
++                let st = &self.board.agent_context().player_states[seat];
++                if st.last_cans().can_act()
++                    && u32::from(st.at_turn().saturating_sub(self.root_turn)) >= self.max_turns
++                {
++                    self.truncated = true;
++                    self.phase = Phase::Done;
++                    for idx in &self.indexes {
++                        agents[idx.agent_idx].end_kyoku(idx.player_id_idx)?;
++                    }
++                    return Ok(());
++                }
++            }
++            return self.set_scenes(agents, None);
++        }
++
++        if self.phase == Phase::Prefix {
++            // 前缀回放与核对已在 prepare_prefix 完成，这里只执行候选动作并进入 Free 阶段
++            self.from_agent = [false; 4];
++            let seat = self.decision_seat as usize;
++            let state = &self.board.agent_context().player_states[seat];
++            if !state.last_cans().can_act() {
++                self.fail("决策点上决策者不能行动".to_owned());
++                return Ok(());
++            }
++            if self.candidate >= 0 {
++                let ev = match action_event(state, self.decision_seat, self.candidate as usize) {
++                    Ok(ev) => ev,
++                    Err(e) => {
++                        self.fail(format!("候选动作 {} 不合法：{e:#}", self.candidate));
++                        return Ok(());
++                    }
++                };
++                if let Err(e) = state.validate_reaction(&ev) {
++                    self.fail(format!("候选动作 {} 不合法：{e:#}", self.candidate));
++                    return Ok(());
++                }
++                self.last_reactions[seat] = EventExt::no_meta(ev);
++            }
++            self.phase = Phase::Free;
++            let forced = self.candidate >= 0;
++            self.set_scenes(agents, forced.then_some(seat))?;
++            return Ok(());
++        }
++        Ok(())
++    }
++
++    fn set_scenes(&mut self, agents: &mut [Box<dyn BatchAgent>], skip: Option<usize>) -> Result<()> {
++        let ctx = self.board.agent_context();
++        for (p, state) in ctx.player_states.iter().enumerate() {
++            if !state.last_cans().can_act() || Some(p) == skip {
++                continue;
++            }
++            let idx = self.indexes[p];
++            agents[idx.agent_idx].set_scene(idx.player_id_idx, ctx.log, state, None)?;
++            self.from_agent[p] = true;
++        }
++        Ok(())
++    }
++
++    fn commit(&mut self, agents: &mut [Box<dyn BatchAgent>]) -> Result<()> {
++        if self.phase == Phase::Done {
++            return Ok(());
++        }
++        let ctx = self.board.agent_context();
++        for (p, state) in ctx.player_states.iter().enumerate() {
++            if !self.from_agent[p] {
++                continue;
++            }
++            let idx = self.indexes[p];
++            self.last_reactions[p] = agents[idx.agent_idx].get_reaction(idx.player_id_idx, ctx.log, state, None)?;
++            self.free_decisions += 1;
++        }
++        Ok(())
++    }
++
++    fn turns_elapsed(&self) -> u32 {
++        if !self.error.is_empty() {
++            return 0;
++        }
++        let seat = self.decision_seat as usize;
++        u32::from(
++            self.board.agent_context().player_states[seat]
++                .at_turn()
++                .saturating_sub(self.root_turn),
++        )
++    }
++
++    fn output(&self) -> JobOutput {
++        if !self.error.is_empty() {
++            return (self.error.clone(), [0; 4], 0, false, false, false, self.free_decisions);
++        }
++        let r = self.board.end();
++        (
++            String::new(),
++            r.scores,
++            r.kyotaku_left,
++            r.has_hora,
++            r.can_renchan,
++            r.has_abortive_ryukyoku,
++            self.free_decisions,
++        )
++    }
++
++    fn trunc_outcome(&self, leaf_idx: i32) -> TruncOutcome {
++        if !self.error.is_empty() {
++            return TruncOutcome {
++                ok: false,
++                truncated: false,
++                leaf_idx: -1,
++                turns: 0,
++                scores: [0; 4],
++                kyotaku_left: 0,
++                has_hora: false,
++                can_renchan: false,
++                has_abortive_ryukyoku: false,
++                free_decisions: self.free_decisions,
++                error: Some(self.error.clone()),
++            };
++        }
++        let r = self.board.end();
++        if self.truncated {
++            TruncOutcome {
++                ok: true,
++                truncated: true,
++                leaf_idx,
++                turns: self.turns_elapsed(),
++                scores: r.scores,
++                kyotaku_left: r.kyotaku_left,
++                has_hora: false,
++                can_renchan: false,
++                has_abortive_ryukyoku: false,
++                free_decisions: self.free_decisions,
++                error: None,
++            }
++        } else {
++            TruncOutcome {
++                ok: true,
++                truncated: false,
++                leaf_idx: -1,
++                turns: self.turns_elapsed(),
++                scores: r.scores,
++                kyotaku_left: r.kyotaku_left,
++                has_hora: r.has_hora,
++                can_renchan: r.can_renchan,
++                has_abortive_ryukyoku: r.has_abortive_ryukyoku,
++                free_decisions: self.free_decisions,
++                error: None,
++            }
++        }
++    }
++}
++
++/// 从完整牌谱或单局行列表里截取 `event_idx`（含）所在局的 `start_kyoku..=event_idx`。
++fn slice_kyoku_prefix<'a>(lines: &'a [String], event_idx: usize) -> Result<&'a [String]> {
++    ensure!(
++        event_idx < lines.len(),
++        "event_idx 越界：{event_idx} >= {}",
++        lines.len()
++    );
++    let mut start = event_idx;
++    loop {
++        if lines[start].contains("\"start_kyoku\"") {
++            return Ok(&lines[start..=event_idx]);
++        }
++        if start == 0 {
++            bail!("找不到 start_kyoku");
++        }
++        start -= 1;
++    }
++}
++
++/// 一局从 `start_kyoku` 到决策点（含）的事件 JSON 行 → 已回放并核对完毕的 `PreparedPrefix`。
++fn prepare_prefix(lines: &[String], decision_seat: u8) -> Result<PreparedPrefix> {
++    let events: Vec<Event> = lines
++        .iter()
++        .map(|l| serde_json::from_str::<Event>(l).with_context(|| format!("解析事件失败：{l}")))
++        .collect::<Result<_>>()?;
++    ensure!(decision_seat < 4, "决策者座位越界");
++    let Some(Event::StartKyoku {
++        bakaze,
++        dora_marker,
++        kyoku,
++        honba,
++        kyotaku,
++        scores,
++        tehais,
++        ..
++    }) = events.first().cloned()
++    else {
++        bail!("第一个事件不是 start_kyoku");
++    };
++    let mut live = VecDeque::new();
++    let mut rinshan_drawn = vec![];
++    let mut doras = vec![dora_marker];
++    let mut script = VecDeque::new();
++    let mut after_kan = false;
++    for ev in &events[1..] {
++        match ev {
++            Event::Tsumo { pai, .. } => {
++                if mem::take(&mut after_kan) {
++                    rinshan_drawn.push(*pai);
++                } else {
++                    live.push_back(*pai);
++                }
++            }
++            Event::Dora { dora_marker } => doras.push(*dora_marker),
++            Event::ReachAccepted { .. } => {}
++            Event::Dahai { .. } | Event::Chi { .. } | Event::Pon { .. } | Event::Reach { .. } => {
++                script.push_back(ev.clone())
++            }
++            Event::Ankan { .. } | Event::Daiminkan { .. } | Event::Kakan { .. } => {
++                after_kan = true;
++                script.push_back(ev.clone());
++            }
++            other => bail!("决策点之前出现了不该有的事件：{other:?}"),
++        }
++    }
++    ensure!(
++        live.len() <= 70 && rinshan_drawn.len() <= 4 && doras.len() <= 5,
++        "摸牌或宝牌数超过上限"
++    );
++
++    // 未见牌 = 136 张 − 配牌 − 已摸的活牌与岭上牌 − 已翻开的宝牌指示牌
++    let mut rest: Vec<Tile> = ALL_TILES.to_vec();
++    let mut remove = |t: Tile| -> Result<()> {
++        let i = rest
++            .iter()
++            .position(|&x| x == t)
++            .with_context(|| format!("牌 {t} 的张数超过 4"))?;
++        rest.swap_remove(i);
++        Ok(())
++    };
++    for &t in tehais.iter().flatten() {
++        ensure!(!t.is_unknown(), "配牌里有未知牌（需要全知牌谱）");
++        remove(t)?;
++    }
++    for &t in live.iter().chain(&rinshan_drawn).chain(&doras) {
++        remove(t)?;
++    }
++    rest.sort_unstable_by_key(|t| t.as_u8());
++
++    let n_live = 70 - live.len();
++    let n_rinshan = 4 - rinshan_drawn.len();
++    let n_dora = 5 - doras.len();
++    ensure!(
++        rest.len() == n_live + n_rinshan + n_dora + 5,
++        "未见牌张数不对：{}",
++        rest.len()
++    );
++    let rest_u8: Vec<u8> = rest.iter().map(|t| t.as_u8()).collect();
++
++    // 前缀回放阶段只消费 live / rinshan_drawn / doras，未见牌部分先用占位切片填充，
++    // 克隆后由 BoardState::set_sim_unseen(rest, seed) 替换为重洗后的牌山。
++    let mut it = rest.into_iter();
++    let live_rest: Vec<Tile> = it.by_ref().take(n_live).collect();
++    let rinshan_rest: Vec<Tile> = it.by_ref().take(n_rinshan).collect();
++    let dora_rest: Vec<Tile> = it.by_ref().take(n_dora).collect();
++    let ura: Vec<Tile> = it.collect();
++
++    let mut streams: [Vec<Tile>; 4] = Default::default();
++    for (i, &t) in live_rest.iter().enumerate() {
++        streams[i % 4].push(t);
++    }
++    for s in &mut streams {
++        s.reverse();
++    }
++    let stack = |head: &[Tile], tail: &[Tile]| -> Vec<Tile> {
++        head.iter().chain(tail).rev().copied().collect()
++    };
++    let yama: Vec<Tile> = live.iter().chain(&live_rest).copied().collect();
++    let board = Board {
++        kyoku: (bakaze.as_u8() - tu8!(E)) * 4 + (kyoku - 1),
++        honba,
++        kyotaku,
++        scores,
++        haipai: tehais,
++        yama,
++        rinshan: stack(&rinshan_drawn, &rinshan_rest),
++        dora_indicators: stack(&doras, &dora_rest),
++        ura_indicators: ura,
++    };
++    let mut state = board.into_sim_state(SimDraws { prefix: live, streams });
++    let mut last_reactions: [EventExt; 4] = Default::default();
++    loop {
++        let reactions = mem::take(&mut last_reactions);
++        let poll = state.poll(reactions)?;
++        if let Poll::End = poll {
++            bail!("决策点之前本局就结束了");
++        }
++        if !script.is_empty() {
++            let head = script.front().cloned().unwrap();
++            let actor = head.actor().map(|a| a as usize);
++            let ctx = state.agent_context();
++            let mut handed = false;
++            for (p, pstate) in ctx.player_states.iter().enumerate() {
++                if !pstate.last_cans().can_act() {
++                    continue;
++                }
++                if Some(p) == actor && pstate.validate_reaction(&head).is_ok() {
++                    last_reactions[p] = EventExt::no_meta(head.clone());
++                    handed = true;
++                }
++            }
++            if handed {
++                script.pop_front();
++            }
++            continue;
++        }
++        let log = state.agent_context().log;
++        if log.len() < events.len() && log.iter().zip(&events).all(|(a, b)| a.event == *b) {
++            continue;
++        }
++        break;
++    }
++
++    let log = state.agent_context().log;
++    if log.len() != events.len() || log.iter().zip(&events).any(|(a, b)| a.event != *b) {
++        let at = log.iter().zip(&events).position(|(a, b)| a.event != *b);
++        bail!(
++            "回放与牌谱不一致：回放 {} 个事件、牌谱 {} 个，第一个不同在 {at:?}",
++            log.len(),
++            events.len()
++        );
++    }
++    let seat = decision_seat as usize;
++    let pstate = &state.agent_context().player_states[seat];
++    ensure!(pstate.last_cans().can_act(), "决策点上决策者不能行动");
++    ensure!(
++        state.sim_prefix_is_empty()
++            && state.remaining_rinshan() == n_rinshan
++            && state.remaining_dora() == n_dora,
++        "前缀回放后牌山状态不一致"
++    );
++    let root_turn = pstate.at_turn();
++
++    Ok(PreparedPrefix {
++        board: state,
++        rest: rest_u8,
++        decision_seat,
++        root_turn,
++        valid: true,
++        error: None,
++    })
++}
++
++/// IEEE-754 binary32 → binary16 位模式（round-to-nearest-even，与 `half::f16::from_f32` 和 `np.float16` 一致）。
++#[inline]
++fn f32_to_f16_bits(val: f32) -> u16 {
++    let bits = val.to_bits();
++    let sign = ((bits >> 16) & 0x8000) as u16;
++    let exp = ((bits >> 23) & 0xff) as i32;
++    let mant = bits & 0x007f_ffff;
++
++    if exp == 0xff {
++        if mant == 0 {
++            return sign | 0x7c00;
++        }
++        let payload = (mant >> 13) as u16;
++        return sign | 0x7e00 | payload;
++    }
++
++    let new_exp = exp - 112;
++    if new_exp >= 31 {
++        return sign | 0x7c00;
++    }
++    if new_exp <= 0 {
++        if new_exp < -10 {
++            return sign;
++        }
++        let m = mant | 0x0080_0000;
++        let shift = (14 - new_exp) as u32;
++        let half_lsb = 1u32 << (shift - 1);
++        let round_mask = (1u32 << shift) - 1;
++        let rem = m & round_mask;
++        let mut h = (m >> shift) as u16;
++        if rem > half_lsb || (rem == half_lsb && (h & 1) != 0) {
++            h += 1;
++        }
++        return sign | h;
++    }
++
++    let mut h = ((new_exp as u16) << 10) | ((mant >> 13) as u16);
++    let rem = mant & 0x1fff;
++    if rem > 0x1000 || (rem == 0x1000 && (h & 1) != 0) {
++        h += 1;
++    }
++    sign | h
++}
++
++fn dedup_engines(engines: &[PyObject], py: Python<'_>) -> (Vec<PyObject>, Vec<usize>) {
++    let mut unique: Vec<usize> = Vec::new();
++    let mut to_unique = vec![0usize; engines.len()];
++    for (k, e) in engines.iter().enumerate() {
++        let ptr = e.as_ptr();
++        match unique.iter().position(|&u| engines[u].as_ptr() == ptr) {
++            Some(u) => to_unique[k] = u,
++            None => {
++                to_unique[k] = unique.len();
++                unique.push(k);
++            }
++        }
++    }
++    let objs: Vec<PyObject> = unique.iter().map(|&k| engines[k].clone_ref(py)).collect();
++    (objs, to_unique)
++}
++
++fn run_wave(all: &mut [Job], agents: &mut [Box<dyn BatchAgent>]) -> Result<()> {
++    loop {
++        let mut active = false;
++        for job in all.iter_mut() {
++            if job.phase != Phase::Done {
++                job.poll(agents)?;
++            }
++        }
++        for job in all.iter_mut() {
++            if job.phase != Phase::Done {
++                job.commit(agents)?;
++                active |= job.phase != Phase::Done;
++            }
++        }
++        if !active {
++            break;
++        }
++    }
++    Ok(())
++}
++
++/// 46 维动作空间的下标 → 决策者的反应事件（与 `agent::mortal` 的换算相同；杠有多种选择时取第一种）。
++fn action_event(state: &PlayerState, actor: u8, action: usize) -> Result<Event> {
++    let cans = state.last_cans();
++    let akas = state.akas_in_hand();
++    let aka_of = |pai: Tile| match pai.deaka().as_u8() {
++        x if (tu8!(1m)..=tu8!(9m)).contains(&x) => akas[0],
++        x if (tu8!(1p)..=tu8!(9p)).contains(&x) => akas[1],
++        x if (tu8!(1s)..=tu8!(9s)).contains(&x) => akas[2],
++        _ => false,
++    };
++    let five = |t: Tile| t.deaka().as_u8() % 9 == 4 && !t.is_jihai();
++    let ev = match action {
++        0..=36 => {
++            ensure!(cans.can_discard, "不能打牌");
++            let pai = must_tile!(action);
++            Event::Dahai { actor, pai, tsumogiri: state.last_self_tsumo().is_some_and(|t| t == pai) }
++        }
++        37 => {
++            ensure!(cans.can_riichi, "不能立直");
++            Event::Reach { actor }
++        }
++        38..=40 => {
++            ensure!(
++                [cans.can_chi_low, cans.can_chi_mid, cans.can_chi_high][action - 38],
++                "不能这样吃"
++            );
++            let pai = state.last_kawa_tile().context("没有可吃的牌")?;
++            let (a, b) = match action {
++                38 => (pai.next(), pai.next().next()),
++                39 => (pai.prev(), pai.next()),
++                _ => (pai.prev().prev(), pai.prev()),
++            };
++            let akaize = |t: Tile| if five(t) && aka_of(t) { t.akaize() } else { t };
++            Event::Chi { actor, target: cans.target_actor, pai, consumed: [akaize(a), akaize(b)] }
++        }
++        41 => {
++            ensure!(cans.can_pon, "不能碰");
++            let pai = state.last_kawa_tile().context("没有可碰的牌")?;
++            let consumed = if five(pai) && aka_of(pai) && !pai.is_aka() { [pai.akaize(), pai.deaka()] } else { [pai.deaka(); 2] };
++            Event::Pon { actor, target: cans.target_actor, pai, consumed }
++        }
++        42 => {
++            ensure!(cans.can_daiminkan || cans.can_ankan || cans.can_kakan, "不能杠");
++            if cans.can_daiminkan {
++                let tile = state.last_kawa_tile().context("没有可杠的牌")?;
++                let consumed = if tile.is_aka() { [tile.deaka(); 3] } else if five(tile) { [tile.akaize(), tile, tile] } else { [tile; 3] };
++                Event::Daiminkan { actor, target: cans.target_actor, pai: tile, consumed }
++            } else if cans.can_ankan {
++                let tile = state.ankan_candidates()[0].deaka();
++                let consumed = if five(tile) { [tile.akaize(), tile, tile, tile] } else { [tile; 4] };
++                Event::Ankan { actor, consumed }
++            } else {
++                let tile = state.kakan_candidates()[0];
++                let (pai, consumed) = if five(tile) && aka_of(tile) {
++                    (tile.akaize(), [tile.deaka(); 3])
++                } else if five(tile) {
++                    (tile.deaka(), [tile.akaize(), tile.deaka(), tile.deaka()])
++                } else {
++                    (tile.deaka(), [tile.deaka(); 3])
++                };
++                Event::Kakan { actor, pai, consumed }
++            }
++        }
++        43 => {
++            ensure!(cans.can_agari(), "不能和");
++            Event::Hora { actor, target: cans.target_actor, deltas: None, ura_markers: None }
++        }
++        44 => {
++            ensure!(cans.can_ryukyoku, "不能流局");
++            Event::Ryukyoku { deltas: None }
++        }
++        45 => Event::None,
++        _ => bail!("动作下标越界：{action}"),
++    };
++    Ok(ev)
++}
++
++#[pyclass]
++#[derive(Clone)]
++pub struct PrefixCache {
++    entries: Arc<Vec<PreparedPrefix>>,
++}
++
++#[pymethods]
++impl PrefixCache {
++    fn __len__(&self) -> usize {
++        self.entries.len()
++    }
++
++    fn valid_flags(&self) -> Vec<bool> {
++        self.entries.iter().map(|e| e.valid).collect()
++    }
++
++    fn errors(&self) -> Vec<Option<String>> {
++        self.entries.iter().map(|e| e.error.clone()).collect()
++    }
++
++    fn root_turns(&self) -> Vec<u32> {
++        self.entries.iter().map(|e| u32::from(e.root_turn)).collect()
++    }
++
++    fn seats(&self) -> Vec<u32> {
++        self.entries.iter().map(|e| u32::from(e.decision_seat)).collect()
++    }
++
++    /// 导出缓存前缀 `idx` 在其 `decision_seat` 视角下的 51 行特权手牌编码（float16, `[51, 34]`）。
++    fn encode_priv_51<'py>(&self, idx: usize, py: Python<'py>) -> Result<Bound<'py, PyAny>> {
++        let entry = self
++            .entries
++            .get(idx)
++            .with_context(|| format!("prefix_id 越界：{idx} >= {}", self.entries.len()))?;
++        ensure!(
++            entry.valid,
++            "无效前缀 {}：{}",
++            idx,
++            entry.error.as_deref().unwrap_or("unknown")
++        );
++        let priv51 = entry.board.encode_priv_51(entry.decision_seat);
++        let bits: Vec<u16> = priv51
++            .as_slice()
++            .context("priv51 not contiguous")?
++            .iter()
++            .map(|&v| f32_to_f16_bits(v))
++            .collect();
++        let np = py.import("numpy")?;
++        let f16 = np.getattr("float16")?;
++        let arr = PyArray1::from_vec(py, bits)
++            .reshape([PRIV51_ROWS, OBS_TILES])?
++            .call_method1("view", (f16,))?;
++        Ok(arr)
++    }
++}
++
++#[pyclass]
++#[derive(Clone, Default)]
++pub struct KyokuSim;
++
++#[pymethods]
++impl KyokuSim {
++    #[staticmethod]
++    fn hand_cache_stats() -> (u64, u64, usize) {
++        crate::algo::sp::hand_cache_stats()
++    }
++    #[staticmethod]
++    fn hand_cache_clear() {
++        crate::algo::sp::hand_cache_clear()
++    }
++
++    #[new]
++    const fn new() -> Self {
++        Self
++    }
++
++    /// 预解析并回放一批决策点前缀，返回可复用的 `PrefixCache`（两阶段 Sequential Halving 零重复 JSON 解析与前缀回放）。
++    ///
++    /// - `kyoku_lines`：完整牌谱行列表或单局行列表的数组；
++    /// - `positions`：`(kyoku_idx, event_idx, decision_seat)` 列表，`event_idx` 为触发该决策的事件在
++    ///   `kyoku_lines[kyoku_idx]` 中的 0-based **含端点**下标（与 `mjvalue_rs` 和 `branch.py` 一致）。
++    #[staticmethod]
++    pub fn prepare_prefixes(
++        kyoku_lines: Vec<Vec<String>>,
++        positions: Vec<(usize, usize, u8)>,
++        py: Python<'_>,
++    ) -> PrefixCache {
++        let entries = py.allow_threads(move || {
++            positions
++                .par_iter()
++                .map(|&(kyoku_idx, event_idx, decision_seat)| {
++                    let Some(lines) = kyoku_lines.get(kyoku_idx) else {
++                        return PreparedPrefix::invalid(
++                            decision_seat,
++                            format!("kyoku_idx 越界：{kyoku_idx} >= {}", kyoku_lines.len()),
++                        );
++                    };
++                    let slice = match slice_kyoku_prefix(lines, event_idx) {
++                        Ok(s) => s,
++                        Err(e) => return PreparedPrefix::invalid(decision_seat, format!("{e:#}")),
++                    };
++                    match prepare_prefix(slice, decision_seat) {
++                        Ok(p) => p,
++                        Err(e) => PreparedPrefix::invalid(decision_seat, format!("{e:#}")),
++                    }
++                })
++                .collect::<Vec<_>>()
++        });
++        PrefixCache {
++            entries: Arc::new(entries),
++        }
++    }
++
++    /// 一批推演任务（向后兼容入口）。内部按 `(lines, decision_seat)` 去重解析与回放前缀，
++    /// 同一局面的 `C × k` 个任务克隆前缀后直接 `set_sim_unseen(rest, seed)`。
++    ///
++    /// 返回每个任务 `(错误信息, 本局结束后四家点数, 剩余供托, 有人和了, 可以连庄, 途中流局, 引擎决策次数)`；
++    /// 错误信息为空串表示成功。点数与座位都是绝对座位。
++    pub fn run(&self, engines: Vec<PyObject>, jobs: Vec<JobInput>, py: Python<'_>) -> Result<Vec<JobOutput>> {
++        if jobs.is_empty() {
++            return Ok(Vec::new());
++        }
++        ensure!(!engines.is_empty(), "engines 为空");
++        for j in &jobs {
++            ensure!(j.4.iter().all(|&k| k < engines.len()), "引擎下标越界");
++        }
++        let (objs, to_unique) = dedup_engines(&engines, py);
++        let mut player_ids: Vec<Vec<u8>> = vec![Vec::new(); objs.len()];
++        let indexes: Vec<[Index; 4]> = jobs
++            .iter()
++            .map(|j| {
++                std::array::from_fn(|seat| {
++                    let u = to_unique[j.4[seat]];
++                    let ret = Index { agent_idx: u, player_id_idx: player_ids[u].len() };
++                    player_ids[u].push(seat as u8);
++                    ret
++                })
++            })
++            .collect();
++        drop(engines);
++
++        py.allow_threads(move || {
++            let mut agents = objs
++                .into_iter()
++                .zip(&player_ids)
++                .map(|(obj, ids)| new_py_agent(obj, ids))
++                .collect::<Result<Vec<Box<dyn BatchAgent>>>>()?;
++
++            // 按 (lines, decision_seat) 去重，每个前缀只解析与回放一次
++            let mut key_to_id: AHashMap<(&[String], u8), usize> = AHashMap::new();
++            let mut unique_keys: Vec<(&[String], u8)> = Vec::new();
++            let mut job_prefix_ids: Vec<usize> = Vec::with_capacity(jobs.len());
++            for j in &jobs {
++                let key = (j.0.as_slice(), j.1);
++                let id = *key_to_id.entry(key).or_insert_with(|| {
++                    let next = unique_keys.len();
++                    unique_keys.push(key);
++                    next
++                });
++                job_prefix_ids.push(id);
++            }
++            let prefixes: Vec<PreparedPrefix> = unique_keys
++                .par_iter()
++                .map(|&(lines, seat)| match prepare_prefix(lines, seat) {
++                    Ok(p) => p,
++                    Err(e) => PreparedPrefix::invalid(seat, format!("{e:#}")),
++                })
++                .collect();
++
++            let mut all: Vec<Job> = jobs
++                .par_iter()
++                .zip(&job_prefix_ids)
++                .zip(&indexes)
++                .map(|((j, &pid), idx)| Job::from_prefix(&prefixes[pid], j.2, j.3, *idx, 0))
++                .collect();
++
++            for (job, idx) in all.iter().zip(&indexes) {
++                if job.phase != Phase::Done {
++                    for i in idx {
++                        agents[i.agent_idx].start_game(i.player_id_idx)?;
++                    }
++                }
++            }
++            run_wave(&mut all, &mut agents)?;
++            Ok(all.iter().map(Job::output).collect())
++        })
++    }
++
++    /// 基于 `PrefixCache` 的截断 / 整局混合推演入口（DannyMaque 补丁 6）。
++    ///
++    /// - `jobs`：`(prefix_id, forced_action, seed, eidx, max_turns)` 列表：
++    ///   - `forced_action >= 0` 强制执行该 46 维动作，`-1` 由引擎自行决定；
++    ///   - `max_turns == 0` 推演到本局结束（整局锚点）；
++    ///   - `max_turns > 0` 在 `decision_seat` 到达 `at_turn - root_turn >= max_turns` 的有效决策点截断
++    ///     （若中途 `Poll::End` 本局自然结束则不截断）。
++    /// - `batch_size`：每波同步推进的最大任务数；`0` 表示整批一次推进。
++    ///
++    /// 返回 dict：
++    /// `{"outcomes": list[dict], "leaf_obs": float16[N_trunc, 1012, 34], "leaf_priv51": float16[N_trunc, 51, 34], "leaf_job_idx": int32[N_trunc]}`。
++    #[pyo3(signature = (prefix_cache, jobs, engines, batch_size = 0))]
++    pub fn run_truncated(
++        &self,
++        prefix_cache: &PrefixCache,
++        jobs: Vec<TruncJobInput>,
++        engines: Vec<PyObject>,
++        batch_size: usize,
++        py: Python<'_>,
++    ) -> Result<PyObject> {
++        let total = jobs.len();
++        if total == 0 {
++            return build_truncated_py_dict(py, Vec::new(), Vec::new(), Vec::new(), Vec::new());
++        }
++        ensure!(!engines.is_empty(), "engines 为空");
++        for j in &jobs {
++            ensure!(j.3.iter().all(|&k| k < engines.len()), "引擎下标越界");
++        }
++        let (objs, to_unique) = dedup_engines(&engines, py);
++        let n_unique = objs.len();
++        let cache = Arc::clone(&prefix_cache.entries);
++        drop(engines);
++
++        let step = if batch_size == 0 || batch_size >= total {
++            total
++        } else {
++            batch_size
++        };
++
++        let (outcomes, leaf_obs_bits, leaf_priv_bits, leaf_job_idx) = py.allow_threads(move || -> Result<_> {
++            let mut outcomes: Vec<TruncOutcome> = Vec::with_capacity(total);
++            let mut leaf_obs_bits: Vec<u16> = Vec::new();
++            let mut leaf_priv_bits: Vec<u16> = Vec::new();
++            let mut leaf_job_idx: Vec<i32> = Vec::new();
++            let multi_chunk = step < total;
++
++            let mut objs_opt = Some(objs);
++            for chunk_start in (0..total).step_by(step) {
++                let chunk_end = (chunk_start + step).min(total);
++                let chunk = &jobs[chunk_start..chunk_end];
++
++                let mut player_ids: Vec<Vec<u8>> = vec![Vec::new(); n_unique];
++                let indexes: Vec<[Index; 4]> = chunk
++                    .iter()
++                    .map(|j| {
++                        std::array::from_fn(|seat| {
++                            let u = to_unique[j.3[seat]];
++                            let ret = Index {
++                                agent_idx: u,
++                                player_id_idx: player_ids[u].len(),
++                            };
++                            player_ids[u].push(seat as u8);
++                            ret
++                        })
++                    })
++                    .collect();
++
++                let chunk_objs: Vec<PyObject> = if multi_chunk {
++                    let src = objs_opt.as_ref().unwrap();
++                    Python::with_gil(|py| src.iter().map(|o| o.clone_ref(py)).collect())
++                } else {
++                    objs_opt.take().unwrap()
++                };
++
++                let mut agents = chunk_objs
++                    .into_iter()
++                    .zip(&player_ids)
++                    .map(|(obj, ids)| new_py_agent(obj, ids))
++                    .collect::<Result<Vec<Box<dyn BatchAgent>>>>()?;
++
++                let mut wave: Vec<Job> = chunk
++                    .par_iter()
++                    .zip(&indexes)
++                    .map(|(&(pid, forced_action, seed, _, max_turns), idx)| {
++                        match cache.get(pid) {
++                            Some(prefix) => {
++                                Job::from_prefix(prefix, forced_action, seed, *idx, max_turns)
++                            }
++                            None => Job::failed(
++                                0,
++                                *idx,
++                                format!("prefix_id 越界：{pid} >= {}", cache.len()),
++                            ),
++                        }
++                    })
++                    .collect();
++
++                for (job, idx) in wave.iter().zip(&indexes) {
++                    if job.phase != Phase::Done {
++                        for i in idx {
++                            agents[i.agent_idx].start_game(i.player_id_idx)?;
++                        }
++                    }
++                }
++
++                run_wave(&mut wave, &mut agents)?;
++
++                // 收集本波截断的任务，并行编码 leaf_obs(4, false) 与 leaf_priv51
++                let trunc_local: Vec<usize> = wave
++                    .iter()
++                    .enumerate()
++                    .filter_map(|(i, j)| (j.error.is_empty() && j.truncated).then_some(i))
++                    .collect();
++
++                let encoded: Vec<(Vec<u16>, Vec<u16>)> = trunc_local
++                    .par_iter()
++                    .map(|&local_i| {
++                        let job = &wave[local_i];
++                        let seat = job.decision_seat as usize;
++                        let (obs_arr, _) = job.board.agent_context().player_states[seat].encode_obs(4, false);
++                        let priv_arr = job.board.encode_priv_51(job.decision_seat);
++                        let obs_bits: Vec<u16> = obs_arr
++                            .as_slice()
++                            .expect("obs_arr contiguous")
++                            .iter()
++                            .map(|&v| f32_to_f16_bits(v))
++                            .collect();
++                        let priv_bits: Vec<u16> = priv_arr
++                            .as_slice()
++                            .expect("priv_arr contiguous")
++                            .iter()
++                            .map(|&v| f32_to_f16_bits(v))
++                            .collect();
++                        (obs_bits, priv_bits)
++                    })
++                    .collect();
++
++                let mut local_leaf_idx = vec![-1i32; wave.len()];
++                leaf_obs_bits.reserve(encoded.len() * OBS_V4_CHANNELS * OBS_TILES);
++                leaf_priv_bits.reserve(encoded.len() * PRIV51_ROWS * OBS_TILES);
++                leaf_job_idx.reserve(encoded.len());
++
++                for (&local_i, (obs_b, priv_b)) in trunc_local.iter().zip(encoded) {
++                    let g_leaf_idx = leaf_job_idx.len() as i32;
++                    local_leaf_idx[local_i] = g_leaf_idx;
++                    leaf_job_idx.push((chunk_start + local_i) as i32);
++                    leaf_obs_bits.extend_from_slice(&obs_b);
++                    leaf_priv_bits.extend_from_slice(&priv_b);
++                }
++
++                for (job, lidx) in wave.iter().zip(local_leaf_idx) {
++                    outcomes.push(job.trunc_outcome(lidx));
++                }
++            }
++
++            Ok((outcomes, leaf_obs_bits, leaf_priv_bits, leaf_job_idx))
++        })?;
++
++        build_truncated_py_dict(py, outcomes, leaf_obs_bits, leaf_priv_bits, leaf_job_idx)
++    }
++}
++
++fn build_truncated_py_dict(
++    py: Python<'_>,
++    outcomes: Vec<TruncOutcome>,
++    leaf_obs_bits: Vec<u16>,
++    leaf_priv_bits: Vec<u16>,
++    leaf_job_idx: Vec<i32>,
++) -> Result<PyObject> {
++    let n_trunc = leaf_job_idx.len();
++    let py_outcomes = PyList::empty(py);
++    for o in outcomes {
++        let d = PyDict::new(py);
++        d.set_item("ok", o.ok)?;
++        d.set_item("truncated", o.truncated)?;
++        d.set_item("leaf_idx", o.leaf_idx)?;
++        d.set_item("turns", o.turns)?;
++        d.set_item("scores", o.scores)?;
++        if o.ok && !o.truncated {
++            let kyoku_end: JobOutput = (
++                String::new(),
++                o.scores,
++                o.kyotaku_left,
++                o.has_hora,
++                o.can_renchan,
++                o.has_abortive_ryukyoku,
++                o.free_decisions,
++            );
++            d.set_item("kyoku_end", kyoku_end)?;
++        } else {
++            d.set_item("kyoku_end", py.None())?;
++        }
++        d.set_item("kyotaku_left", o.kyotaku_left)?;
++        d.set_item("has_hora", o.has_hora)?;
++        d.set_item("can_renchan", o.can_renchan)?;
++        d.set_item("has_abortive_ryukyoku", o.has_abortive_ryukyoku)?;
++        d.set_item("free_decisions", o.free_decisions)?;
++        match o.error {
++            Some(msg) => d.set_item("error", msg)?,
++            None => d.set_item("error", py.None())?,
++        }
++        py_outcomes.append(d)?;
++    }
++
++    let np = py.import("numpy")?;
++    let f16_dtype = np.getattr("float16")?;
++    let leaf_obs = PyArray1::from_vec(py, leaf_obs_bits)
++        .reshape([n_trunc, OBS_V4_CHANNELS, OBS_TILES])?
++        .call_method1("view", (&f16_dtype,))?;
++    let leaf_priv51 = PyArray1::from_vec(py, leaf_priv_bits)
++        .reshape([n_trunc, PRIV51_ROWS, OBS_TILES])?
++        .call_method1("view", (&f16_dtype,))?;
++    let leaf_job_arr = PyArray1::from_vec(py, leaf_job_idx);
++
++    let out = PyDict::new(py);
++    out.set_item("outcomes", py_outcomes)?;
++    out.set_item("leaf_obs", leaf_obs)?;
++    out.set_item("leaf_priv51", leaf_priv51)?;
++    out.set_item("leaf_job_idx", leaf_job_arr)?;
++    Ok(out.into_any().unbind())
++}
++
++const ALL_TILES: [Tile; 136] = {
++    let mut out = [t!(1m); 136];
++    let mut i = 0;
++    while i < 136 {
++        let kind = (i / 4) as u8;
++        // 每种牌 4 张；5m/5p/5s 的第一张是赤五（与 board.rs 的 UNSHUFFLED 相同）
++        out[i] = if i % 4 == 0 && kind == tu8!(5m) {
++            t!(5mr)
++        } else if i % 4 == 0 && kind == tu8!(5p) {
++            t!(5pr)
++        } else if i % 4 == 0 && kind == tu8!(5s) {
++            t!(5sr)
++        } else {
++            Tile::new_unchecked(kind)
++        };
++        i += 1;
++    }
++    out
++};
++
++#[cfg(test)]
++mod sim_patch6_tests {
++    use super::*;
++    use rand::prelude::*;
++    use rand_chacha::ChaCha12Rng;
++
++    fn sample_prefix_lines() -> Vec<String> {
++        let mut board = Board {
++            kyoku: 0,
++            honba: 0,
++            kyotaku: 0,
++            scores: [25000; 4],
++            ..Default::default()
++        };
++        board.init_from_seed((42, 99));
++        let mut state = board.into_state();
++        let mut step_count = 0;
++        // Play a few tsumogiri discards so all 4 players have discards & turns
++        loop {
++            let poll = state.poll(Default::default()).unwrap();
++            assert!(matches!(poll, Poll::InGame));
++            let ctx = state.agent_context();
++            if step_count >= 6 {
++                break;
++            }
++            let mut reactions: [EventExt; 4] = Default::default();
++            for (p, st) in ctx.player_states.iter().enumerate() {
++                if st.last_cans().can_discard {
++                    let pai = st.last_self_tsumo().unwrap();
++                    reactions[p] = EventExt::no_meta(Event::Dahai {
++                        actor: p as u8,
++                        pai,
++                        tsumogiri: true,
++                    });
++                }
++            }
++            let poll2 = state.poll(reactions).unwrap();
++            assert!(matches!(poll2, Poll::InGame));
++            step_count += 1;
++            if step_count >= 6 {
++                break;
++            }
++        }
++        state
++            .agent_context()
++            .log
++            .iter()
++            .map(|e| serde_json::to_string(&e.event).unwrap())
++            .collect()
++    }
++
++    #[test]
++    fn f32_to_f16_bits_matches_ieee754() {
++        assert_eq!(f32_to_f16_bits(0.0), 0x0000);
++        assert_eq!(f32_to_f16_bits(-0.0), 0x8000);
++        assert_eq!(f32_to_f16_bits(1.0), 0x3c00);
++        assert_eq!(f32_to_f16_bits(-1.0), 0xbc00);
++        assert_eq!(f32_to_f16_bits(0.5), 0x3800);
++        assert_eq!(f32_to_f16_bits(2.0), 0x4000);
++        assert_eq!(f32_to_f16_bits(1.0 / 6.0), 0x3155);
++        assert_eq!(f32_to_f16_bits(2.0 / 6.0), 0x3555);
++        assert_eq!(f32_to_f16_bits(3.0 / 6.0), 0x3800);
++        assert_eq!(f32_to_f16_bits(4.0 / 6.0), 0x3955);
++        assert_eq!(f32_to_f16_bits(5.0 / 6.0), 0x3aab);
++        assert_eq!(f32_to_f16_bits(65504.0), 0x7bff);
++        assert_eq!(f32_to_f16_bits(65536.0), 0x7c00);
++        assert_eq!(f32_to_f16_bits(f32::INFINITY), 0x7c00);
++        assert_eq!(f32_to_f16_bits(f32::NEG_INFINITY), 0xfc00);
++        assert_eq!(f32_to_f16_bits(f32::from_bits(0x3380_0000)), 0x0001); // 2^-24
++        assert_eq!(f32_to_f16_bits(f32::from_bits(0x3300_0000)), 0x0000); // 2^-25 ties to even 0
++        assert_ne!(f32_to_f16_bits(f32::NAN) & 0x7c00, 0);
++        assert_ne!(f32_to_f16_bits(f32::NAN) & 0x03ff, 0);
++    }
++
++    #[test]
++    fn prefix_clone_and_set_sim_unseen_matches_fresh_replay() {
++        let lines = sample_prefix_lines();
++        // Find who can act at the end of `lines`
++        let mut seat = 0u8;
++        for s in 0..4u8 {
++            if prepare_prefix(&lines, s).is_ok() {
++                seat = s;
++                break;
++            }
++        }
++        let pref = prepare_prefix(&lines, seat).expect("prefix should be valid");
++        assert!(pref.valid);
++
++        for seed in [0u64, 1, 123456789, u64::MAX] {
++            let mut b1 = pref.board.clone();
++            b1.set_sim_unseen(&pref.rest, seed);
++
++            // Build fresh from scratch using the exact old algorithm
++            let events: Vec<Event> = lines
++                .iter()
++                .map(|l| serde_json::from_str::<Event>(l).unwrap())
++                .collect();
++            let Event::StartKyoku {
++                bakaze,
++                dora_marker,
++                kyoku,
++                honba,
++                kyotaku,
++                scores,
++                tehais,
++                ..
++            } = events[0].clone()
++            else {
++                panic!();
++            };
++            let mut live = VecDeque::new();
++            let mut rinshan_drawn = vec![];
++            let mut doras = vec![dora_marker];
++            let mut script = VecDeque::new();
++            let mut after_kan = false;
++            for ev in &events[1..] {
++                match ev {
++                    Event::Tsumo { pai, .. } => {
++                        if mem::take(&mut after_kan) {
++                            rinshan_drawn.push(*pai);
++                        } else {
++                            live.push_back(*pai);
++                        }
++                    }
++                    Event::Dora { dora_marker } => doras.push(*dora_marker),
++                    Event::ReachAccepted { .. } => {}
++                    Event::Dahai { .. } | Event::Chi { .. } | Event::Pon { .. } | Event::Reach { .. } => {
++                        script.push_back(ev.clone())
++                    }
++                    Event::Ankan { .. } | Event::Daiminkan { .. } | Event::Kakan { .. } => {
++                        after_kan = true;
++                        script.push_back(ev.clone());
++                    }
++                    _ => panic!(),
++                }
++            }
++            let mut rest = ALL_TILES.to_vec();
++            for &t in tehais
++                .iter()
++                .flatten()
++                .chain(live.iter())
++                .chain(&rinshan_drawn)
++                .chain(&doras)
++            {
++                let i = rest.iter().position(|&x| x == t).unwrap();
++                rest.swap_remove(i);
++            }
++            rest.sort_unstable_by_key(|t| t.as_u8());
++            let mut rng = ChaCha12Rng::seed_from_u64(seed);
++            rest.shuffle(&mut rng);
++            let n_live = 70 - live.len();
++            let n_rinshan = 4 - rinshan_drawn.len();
++            let n_dora = 5 - doras.len();
++            let mut it = rest.into_iter();
++            let live_rest: Vec<Tile> = it.by_ref().take(n_live).collect();
++            let rinshan_rest: Vec<Tile> = it.by_ref().take(n_rinshan).collect();
++            let dora_rest: Vec<Tile> = it.by_ref().take(n_dora).collect();
++            let ura: Vec<Tile> = it.collect();
++            let mut streams: [Vec<Tile>; 4] = Default::default();
++            for (i, &t) in live_rest.iter().enumerate() {
++                streams[i % 4].push(t);
++            }
++            for s in &mut streams {
++                s.reverse();
++            }
++            let stack = |head: &[Tile], tail: &[Tile]| -> Vec<Tile> {
++                head.iter().chain(tail).rev().copied().collect()
++            };
++            let yama: Vec<Tile> = live.iter().chain(&live_rest).copied().collect();
++            let board = Board {
++                kyoku: (bakaze.as_u8() - tu8!(E)) * 4 + (kyoku - 1),
++                honba,
++                kyotaku,
++                scores,
++                haipai: tehais,
++                yama,
++                rinshan: stack(&rinshan_drawn, &rinshan_rest),
++                dora_indicators: stack(&doras, &dora_rest),
++                ura_indicators: ura,
++            };
++            let mut b2 = board.into_sim_state(SimDraws { prefix: live, streams });
++            let mut last_reactions: [EventExt; 4] = Default::default();
++            loop {
++                let reactions = mem::take(&mut last_reactions);
++                assert!(matches!(b2.poll(reactions).unwrap(), Poll::InGame));
++                if !script.is_empty() {
++                    let head = script.front().cloned().unwrap();
++                    let actor = head.actor().map(|a| a as usize);
++                    let mut handed = false;
++                    for (p, st) in b2.agent_context().player_states.iter().enumerate() {
++                        if st.last_cans().can_act()
++                            && Some(p) == actor
++                            && st.validate_reaction(&head).is_ok()
++                        {
++                            last_reactions[p] = EventExt::no_meta(head.clone());
++                            handed = true;
++                        }
++                    }
++                    if handed {
++                        script.pop_front();
++                    }
++                    continue;
++                }
++                let log = b2.agent_context().log;
++                if log.len() < events.len() {
++                    continue;
++                }
++                break;
++            }
++
++            // Now play both boards to end with tsumogiri and assert exact identical log & scores!
++            loop {
++                let mut r1: [EventExt; 4] = Default::default();
++                let mut r2: [EventExt; 4] = Default::default();
++                for p in 0..4 {
++                    let s1 = &b1.agent_context().player_states[p];
++                    let s2 = &b2.agent_context().player_states[p];
++                    assert_eq!(s1.tehai(), s2.tehai());
++                    assert_eq!(s1.at_turn(), s2.at_turn());
++                    if s1.last_cans().can_discard {
++                        let pai = s1.last_self_tsumo().unwrap();
++                        r1[p] = EventExt::no_meta(Event::Dahai {
++                            actor: p as u8,
++                            pai,
++                            tsumogiri: true,
++                        });
++                        r2[p] = r1[p].clone();
++                    }
++                }
++                let p1 = b1.poll(r1).unwrap();
++                let p2 = b2.poll(r2).unwrap();
++                match (p1, p2) {
++                    (Poll::End, Poll::End) => break,
++                    (Poll::InGame, Poll::InGame) => {}
++                    _ => panic!("poll mismatch between cloned and fresh board"),
++                }
++            }
++            assert_eq!(b1.end().scores, b2.end().scores);
++            assert_eq!(b1.end().has_hora, b2.end().has_hora);
++            assert_eq!(b1.end().can_renchan, b2.end().can_renchan);
++            assert_eq!(b1.agent_context().log.len(), b2.agent_context().log.len());
++        }
++    }
++
++    #[test]
++    fn encode_priv_51_matches_oracle_prefix_and_ignores_wall() {
++        let lines = sample_prefix_lines();
++        let mut seat = 0u8;
++        for s in 0..4u8 {
++            if prepare_prefix(&lines, s).is_ok() {
++                seat = s;
++                break;
++            }
++        }
++        let pref = prepare_prefix(&lines, seat).unwrap();
++        let mut b1 = pref.board.clone();
++        b1.set_sim_unseen(&pref.rest, 111);
++        let mut b2 = pref.board.clone();
++        b2.set_sim_unseen(&pref.rest, 999);
++
++        for s in 0..4u8 {
++            let p1 = b1.encode_priv_51(s);
++            let p2 = b2.encode_priv_51(s);
++            assert_eq!(p1.dim(), (51, 34));
++            // Wall / rinshan / ura shuffle MUST NOT change encode_priv_51 at all!
++            assert_eq!(p1, p2);
++            // Must match first 51 rows of encode_oracle_obs(s, 4) when all opponents have shanten >= 0
++            let oracle_full = b1.encode_oracle_obs(s, 4);
++            let oracle_51 = oracle_full.slice(ndarray::s![..51, ..]);
++            assert_eq!(p1.view(), oracle_51);
++        }
++    }
++}
+diff --git a/src/arena/table.rs b/src/arena/table.rs
+new file mode 100644
+index 0000000..f761264
+--- /dev/null
++++ b/src/arena/table.rs
+@@ -0,0 +1,254 @@
++//! 每个座位指定引擎的对局入口（DannyMaque 补丁）。
++//!
++//! `OneVsThree` 只接两个引擎（挑战者 + 坐其余三席的对手），而且座位轮换方式写死。`Table` 接任意多个引擎，
++//! 每局给出四个座位各用哪个引擎、用哪个种子，所以 1v3、混合桌（挑战者 + 三个不同对手）、两两对打都能表达。
++//! 所有局在一个 `BatchGame` 里同步推进：每个引擎每一步收到它负责的全部座位的局面，一次批量推理。
++//!
++//! 同一个 Python 引擎对象可以出现在多个位置，它只会被建成一个 agent（按 Python 对象的身份去重），
++//! 所以一桌里三家都是同一个模型时，三家的局面会合成一批。
++
++use super::game::{BatchGame, Index};
++use super::result::GameResult;
++use crate::agent::{BatchAgent, new_py_agent};
++use crate::mjai::Event;
++use std::fs::{self, File};
++use std::io;
++use std::path::PathBuf;
++
++use anyhow::{Result, ensure};
++use flate2::Compression;
++use flate2::read::GzEncoder;
++use pyo3::prelude::*;
++use rayon::prelude::*;
++
++/// Per-game detailed stats extracted from `GameResult::game_log`.
++/// Returns `(kyokus, ryuukyokus, seat_stats)` where each seat has 14 counters:
++/// [0] horas, [1] tsumos, [2] rons, [3] hora_points,
++/// [4] houjuus, [5] houjuu_points, [6] riichis, [7] riichi_horas, [8] riichi_houjuus,
++/// [9] fuuros, [10] fuuro_horas, [11] fuuro_houjuus, [12] dama_horas, [13] ryuukyoku_plus.
++fn extract_game_stats(r: &GameResult) -> (u32, u32, [[i64; 14]; 4]) {
++    let mut kyokus: u32 = 0;
++    let mut ryuukyokus: u32 = 0;
++    let mut st = [[0i64; 14]; 4];
++
++    for kyoku in &r.game_log {
++        if kyoku.is_empty() {
++            continue;
++        }
++        kyokus += 1;
++        let mut riichi = [false; 4];
++        let mut fuuro = [false; 4];
++        for ev in kyoku {
++            match &ev.event {
++                Event::ReachAccepted { actor } => {
++                    riichi[*actor as usize] = true;
++                }
++                Event::Chi { actor, .. }
++                | Event::Pon { actor, .. }
++                | Event::Daiminkan { actor, .. } => {
++                    fuuro[*actor as usize] = true;
++                }
++                Event::Hora {
++                    actor,
++                    target,
++                    deltas,
++                    ..
++                } => {
++                    let a = *actor as usize;
++                    let t = *target as usize;
++                    st[a][0] += 1; // horas
++                    if a == t {
++                        st[a][1] += 1; // tsumos
++                    } else {
++                        st[a][2] += 1; // rons
++                        st[t][4] += 1; // houjuus
++                        if riichi[t] {
++                            st[t][8] += 1; // riichi_houjuus
++                        }
++                        if fuuro[t] {
++                            st[t][11] += 1; // fuuro_houjuus
++                        }
++                        if let Some(d) = deltas {
++                            st[t][5] += (-d[t]).max(0) as i64; // houjuu_points
++                        }
++                    }
++                    if riichi[a] {
++                        st[a][7] += 1; // riichi_horas
++                    } else if fuuro[a] {
++                        st[a][10] += 1; // fuuro_horas
++                    } else {
++                        st[a][12] += 1; // dama_horas
++                    }
++                    if let Some(d) = deltas {
++                        st[a][3] += d[a].max(0) as i64; // hora_points
++                    }
++                }
++                Event::Ryukyoku { deltas } => {
++                    ryuukyokus += 1;
++                    if let Some(d) = deltas {
++                        for s in 0..4 {
++                            if d[s] > 0 {
++                                st[s][13] += 1; // ryuukyoku_plus
++                            }
++                        }
++                    }
++                }
++                _ => {}
++            }
++        }
++        for s in 0..4 {
++            if riichi[s] {
++                st[s][6] += 1; // riichis
++            }
++            if fuuro[s] {
++                st[s][9] += 1; // fuuros
++            }
++        }
++    }
++    (kyokus, ryuukyokus, st)
++}
++
++#[pyclass]
++#[derive(Clone, Default)]
++pub struct Table {
++    pub disable_progress_bar: bool,
++    pub log_dir: Option<String>,
++}
++
++#[pymethods]
++impl Table {
++    #[new]
++    #[pyo3(signature = (*, disable_progress_bar = true, log_dir = None))]
++    const fn new(disable_progress_bar: bool, log_dir: Option<String>) -> Self {
++        Self {
++            disable_progress_bar,
++            log_dir,
++        }
++    }
++
++    /// 打一批半庄。
++    ///
++    /// - `engines`：Python 引擎列表（libriichi 的 Python agent 约定，同 `OneVsThree`）
++    /// - `seats`：每局 `[座位 0..3 用的引擎下标]`
++    /// - `seeds`：每局 `(nonce, key)`；牌山由 (nonce, key, 局数, 本场) 决定，与 `OneVsThree` 相同
++    /// - `log_names`：每局牌谱的文件名（写在 `log_dir` 下，gzip）；给了 `log_dir` 时必须给
++    ///
++    /// 返回每局 `(终局点数[4], 名次[4])`，都按绝对座位，名次 0 = 一位；同分按座位（东家优先）。
++    #[pyo3(signature = (engines, seats, seeds, log_names = None))]
++    pub fn play(
++        &self,
++        engines: Vec<PyObject>,
++        seats: Vec<[usize; 4]>,
++        seeds: Vec<(u64, u64)>,
++        log_names: Option<Vec<String>>,
++        py: Python<'_>,
++    ) -> Result<Vec<([i32; 4], [u8; 4])>> {
++        let results = self.run_games(engines, seats, seeds, log_names, py)?;
++        Ok(results
++            .iter()
++            .map(|r| (r.scores, r.rankings().rank_by_player))
++            .collect())
++    }
++
++    /// 打一批半庄，并直接返回每局逐座位的详细攻防/打法统计（零日志落盘开销）。
++    /// 返回 `(终局点数[4], 名次[4], 局数, 流局数, 每座位14项统计[4][14])`。
++    #[pyo3(signature = (engines, seats, seeds, log_names = None))]
++    pub fn play_with_stats(
++        &self,
++        engines: Vec<PyObject>,
++        seats: Vec<[usize; 4]>,
++        seeds: Vec<(u64, u64)>,
++        log_names: Option<Vec<String>>,
++        py: Python<'_>,
++    ) -> Result<Vec<([i32; 4], [u8; 4], u32, u32, [[i64; 14]; 4])>> {
++        let results = self.run_games(engines, seats, seeds, log_names, py)?;
++        Ok(py.allow_threads(|| {
++            results
++                .par_iter()
++                .map(|r| {
++                    let (kyokus, ryuukyokus, st) = extract_game_stats(r);
++                    (r.scores, r.rankings().rank_by_player, kyokus, ryuukyokus, st)
++                })
++                .collect()
++        }))
++    }
++}
++
++impl Table {
++    fn run_games(
++        &self,
++        engines: Vec<PyObject>,
++        seats: Vec<[usize; 4]>,
++        seeds: Vec<(u64, u64)>,
++        log_names: Option<Vec<String>>,
++        py: Python<'_>,
++    ) -> Result<Vec<GameResult>> {
++        ensure!(!engines.is_empty(), "engines 为空");
++        ensure!(seats.len() == seeds.len(), "seats 与 seeds 长度不同");
++        ensure!(!seats.is_empty(), "没有对局");
++        for s in &seats {
++            ensure!(s.iter().all(|&k| k < engines.len()), "seats 里的引擎下标越界");
++        }
++        if self.log_dir.is_some() {
++            ensure!(
++                log_names.as_ref().is_some_and(|n| n.len() == seats.len()),
++                "给了 log_dir 时 log_names 必须与对局数相同"
++            );
++        }
++
++        // 同一个 Python 对象只建一个 agent
++        let mut unique: Vec<usize> = Vec::new(); // unique[u] = engines 里第一次出现的下标
++        let mut to_unique = vec![0usize; engines.len()];
++        for (k, e) in engines.iter().enumerate() {
++            let ptr = e.as_ptr();
++            match unique.iter().position(|&u| engines[u].as_ptr() == ptr) {
++                Some(u) => to_unique[k] = u,
++                None => {
++                    to_unique[k] = unique.len();
++                    unique.push(k);
++                }
++            }
++        }
++        let mut player_ids: Vec<Vec<u8>> = vec![Vec::new(); unique.len()];
++        let indexes: Vec<[Index; 4]> = seats
++            .iter()
++            .map(|row| {
++                std::array::from_fn(|seat| {
++                    let u = to_unique[row[seat]];
++                    let ret = Index {
++                        agent_idx: u,
++                        player_id_idx: player_ids[u].len(),
++                    };
++                    player_ids[u].push(seat as u8);
++                    ret
++                })
++            })
++            .collect();
++        let objs: Vec<PyObject> = unique.iter().map(|&k| engines[k].clone_ref(py)).collect();
++        drop(engines);
++
++        // 与 OneVsThree 相同，长时间运行时必须释放 GIL，否则 Python 的 GC 无法运行
++        py.allow_threads(move || {
++            let mut agents = objs
++                .into_iter()
++                .zip(&player_ids)
++                .map(|(obj, ids)| new_py_agent(obj, ids))
++                .collect::<Result<Vec<Box<dyn BatchAgent>>>>()?;
++            let batch_game = BatchGame::tenhou_hanchan(self.disable_progress_bar);
++            let results = batch_game.run(&mut agents, &indexes, &seeds)?;
++
++            if let (Some(dir), Some(names)) = (&self.log_dir, &log_names) {
++                fs::create_dir_all(dir)?;
++                results.par_iter().zip(names).try_for_each(|(r, name)| {
++                    let path: PathBuf = [dir.as_str(), name.as_str()].iter().collect();
++                    let log = r.dump_json_log()?;
++                    let mut comp = GzEncoder::new(log.as_bytes(), Compression::fast());
++                    let mut f = File::create(path)?;
++                    io::copy(&mut comp, &mut f)?;
++                    anyhow::Ok(())
++                })?;
++            }
++            Ok(results)
++        })
++    }
++}
+diff --git a/src/state/obs_repr.rs b/src/state/obs_repr.rs
+index 998917f..ed103d5 100644
+--- a/src/state/obs_repr.rs
++++ b/src/state/obs_repr.rs
+@@ -123,7 +123,7 @@ impl<'a> ObsEncoderContext<'a> {
+         }
+     }
+ 
+-    fn encode_obs(mut self) -> (Array2<f32>, Array1<bool>) {
++    fn encode_obs(mut self, stage_gpu: bool) -> (Array2<f32>, Array1<bool>) {
+         let state = self.state;
+         let cans = state.last_cans;
+ 
+@@ -562,7 +562,22 @@ impl<'a> ObsEncoderContext<'a> {
+         self.idx += 1;
+ 
+         if self.version == 4 {
+-            if let Ok(SinglePlayerTables { max_ev_table }) = state.single_player_tables() {
++            let cur = if stage_gpu { state.real_time_shanten() } else { -1 };
++            let before_draw = if cans.can_discard { 0 } else { 4 - state.rel(cans.target_actor) as u8 };
++            if stage_gpu && !cfg!(feature = "sp_reproduce_cpp_ver") && cur >= 4 && !state.riichi_accepted[0]
++                && state.tiles_left.saturating_sub(before_draw) >= 4 {
++                // Dedicated staging format for gpu_sp only. These final three
++                // rows are zero in the decoded high-shanten observation.
++                for i in 0..34 {
++                    self.arr.assign(1009, i, state.tehai[i] as f32);
++                    self.arr.assign(1010, i, (4 - state.tiles_seen[i]) as f32);
++                }
++                self.arr.assign(1011, 0, -1.0);
++                self.arr.assign(1011, 1, state.tehai_len_div3 as f32);
++                self.arr.assign(1011, 2, cur as f32);
++                self.arr.assign(1011, 3, u8::from(cans.can_discard) as f32);
++                self.idx += 2 + 2 * 34 + 2 + 3 * MAX_NUM_TURNS;
++            } else if let Ok(SinglePlayerTables { max_ev_table }) = state.single_player_tables() {
+                 // Get the max EV from the table that maximizes EV, which should
+                 // be the global max EV.
+                 //
+@@ -625,7 +640,7 @@ impl<'a> ObsEncoderContext<'a> {
+ 
+         assert_eq!(self.idx, self.arr.rows());
+         let arr = self.arr.build();
+-        debug_assert!(arr.iter().all(|&v| (0. ..=1.).contains(&v)));
++        debug_assert!(stage_gpu || arr.iter().all(|&v| (0. ..=1.).contains(&v)));
+         (arr, self.mask)
+     }
+ 
+@@ -775,6 +790,12 @@ impl<'a> ObsEncoderContext<'a> {
+ 
+ #[pymethods]
+ impl PlayerState {
++    #[pyo3(name = "_gpu_sp_staging")]
++    fn gpu_sp_staging_py<'py>(&self, kan: bool, py: Python<'py>)
++        -> (Bound<'py, PyArray2<f32>>, Bound<'py, PyArray1<bool>>) {
++        let (obs, mask) = self.encode_sp_staging(4, kan);
++        (PyArray2::from_owned_array(py, obs), PyArray1::from_owned_array(py, mask))
++    }
+     /// Returns `(obs, mask)`
+     #[pyo3(name = "encode_obs")]
+     fn encode_obs_py<'py>(
+@@ -794,6 +815,10 @@ impl PlayerState {
+     /// Returns `(obs, mask)`
+     #[must_use]
+     pub fn encode_obs(&self, version: u32, at_kan_select: bool) -> (Array2<f32>, Array1<bool>) {
+-        ObsEncoderContext::new(self, version, at_kan_select).encode_obs()
++        ObsEncoderContext::new(self, version, at_kan_select).encode_obs(false)
+     }
++    pub(crate) fn encode_sp_staging(&self, version: u32, kan: bool) -> (Array2<f32>, Array1<bool>) {
++        ObsEncoderContext::new(self, version, kan).encode_obs(true)
++    }
++
+ }
+diff --git a/src/state/player_state.rs b/src/state/player_state.rs
+index 269b2e7..2fbaf14 100644
+--- a/src/state/player_state.rs
++++ b/src/state/player_state.rs
+@@ -82,8 +82,8 @@ pub struct PlayerState {
+     pub(super) riichi_sutehais: [Option<Sutehai>; 4],
+ 
+     /// Using 34-D arrays here may be more efficient, but I don't want to mess up
+-    /// with aka doras.
+-    pub(super) kawa_overview: [ArrayVec<[Tile; 24]>; 4],
++    /// with aka doras. Capacity 32 avoids rare >24-discard overflow (same edge case as `kawa`).
++    pub(super) kawa_overview: [ArrayVec<[Tile; 32]>; 4],
+     pub(super) fuuro_overview: [ArrayVec<[ArrayVec<[Tile; 4]>; 4]>; 4],
+     /// In this field all `Tile` are deaka'd.
+     pub(super) ankan_overview: [ArrayVec<[Tile; 4]>; 4],

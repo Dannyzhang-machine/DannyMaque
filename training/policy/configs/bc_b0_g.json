@@ -1,0 +1,8 @@
+{
+  "model": {"arch": "b0", "channels": 256, "blocks": 24},
+  "variants": [
+    {"name": "bc", "weighting": "none"},
+    {"name": "awbc_g", "weighting": "skill_g", "beta": "auto", "beta_scale": 1.0, "w_max": 20.0}
+  ],
+  "train": {"epochs": 3, "k_per_seat": 16}
+}

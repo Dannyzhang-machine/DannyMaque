@@ -1,0 +1,4 @@
+{
+  "model": {"arch": "b1", "ev_layers": 4, "fuse_gate_init": 0.1, "glob_dim": 10, "grp_prior": true, "belief_head": true},
+  "train": {"epochs": 4}
+}

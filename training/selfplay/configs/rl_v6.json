@@ -1,0 +1,119 @@
+{
+  "models": {
+    "policy_init": "../../models/policy/rl_v6_init.pt",
+    "reference": null,
+    "vg": "../../models/value/vg_v6_init.pt",
+    "vh": "../../models/value/vh_v2_20261016.pt",
+    "grp": "../../models/grp/grp_v1_20261013.pt"
+  },
+  "league": {
+    "opponents": [
+      {
+        "name": "mortal_local",
+        "kind": "mortal",
+        "path": "../../software/Model/checkpoint/model_bestpoint_danny.pth",
+        "weight": 0.5,
+        "epsilon": 0.05,
+        "temperature": 0.05
+      },
+      {
+        "name": "mortal_582500",
+        "kind": "mortal",
+        "path": "../../models/baselines/mortal_community/mortal_582500.pth",
+        "weight": 0.5,
+        "epsilon": 0.05,
+        "temperature": 0.05
+      },
+      {
+        "name": "mortal_s42",
+        "kind": "mortal",
+        "path": "../../models/baselines/mortal_s42/s42-inference.pth",
+        "eval_only": true
+      }
+    ],
+    "snapshot_weight": 0.25,
+    "self_weight": 0.55,
+    "keep_snapshots": 8,
+    "snapshot_temperature": 1.0,
+    "snapshot_epsilon": 0.05,
+    "self_temperature": 1.0,
+    "self_epsilon": null,
+    "max_cached": 4
+  },
+  "rollout": {
+    "seeds_per_iter": 160,
+    "tables_per_iter": 160,
+    "opponents_per_iter": 4,
+    "temperature": 1.0,
+    "play_threads": 4,
+    "play_devices": "cuda:0,cuda:1",
+    "multi_settlement": true,
+    "anchor_frac_start": 0.20,
+    "anchor_frac_end": 0.05,
+    "anchor_anneal_iters": 500,
+    "hetero_frac": 0.50,
+    "snapshot_table_frac": 0.25,
+    "snapshot_seats_per_table": 1,
+    "anchor_learner_seats": 1,
+    "anchor_duplicate": true
+  },
+  "ppo": {
+    "advantage": "gae",
+    "gae_lambda": 0.8,
+    "critic": "vg",
+    "kl_ref": "ema",
+    "kl_coef": 0.02,
+    "ent_coef": 0.001,
+    "lr": 5e-5,
+    "minibatch": 512,
+    "accum": 128,
+    "epochs": 2,
+    "ema_decay": 0.98,
+    "aux_belief_coef": 0.05,
+    "aux_dealin_coef": 0.05,
+    "eval_vh": false
+  },
+  "critic": {
+    "refresh": true,
+    "human_max_shards": 8,
+    "score_weight": 0.25,
+    "train_vh": false
+  },
+  "schedule": {
+    "iterations": 100000,
+    "snapshot_every": 25,
+    "eval_every": 1000000,
+    "memory_every": 10,
+    "hang_exit_minutes": 30
+  },
+  "branch": {
+    "enabled": true,
+    "backend": "cpu",
+    "p_min": 0.05,
+    "max_cands": 3,
+    "k": 4,
+    "halving": true,
+    "k0": 2,
+    "k1": 4,
+    "early_stop_gap": 0.15,
+    "max_turns": 3,
+    "anchor_frac": 0.15,
+    "budget_jobs": 24000,
+    "max_seconds": 240,
+    "time_frac": 0.20,
+    "weighting": "critical",
+    "stakes_turn": 12,
+    "stakes_shanten": 1,
+    "stakes_boost": 8.0,
+    "critical_top_frac": 0.15,
+    "critical_south_boost": 3.0,
+    "critical_score_gap": 8000,
+    "threads_per_device": 2,
+    "jobs_per_call": 2048,
+    "gae_on_uncertain": true,
+    "gae_weight_on_rolled": 0.5,
+    "weight": 0.5,
+    "replay_iters": 0,
+    "replay_weight": 0.5
+  }
+}

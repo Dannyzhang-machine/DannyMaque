@@ -1,0 +1,43 @@
+{
+  "_note": "系统测试（docs/design/system-test-202610.md）4080 节点：面板评估。路径相对 training/selfplay；rl_v2 快照从 3090 Ti 那台拷到 runs/rl_v2_snapshots/。luck 档位由 scripts/campaign_panel.sh 按试跑结果改写。",
+  "utility": "symmetric",
+  "reference": "rl_v1",
+  "challengers": {
+    "pi0": "policy:../../models/policy/pi0_bc_20261016.pt",
+    "rl_v1": "policy:../../models/policy/rl_v1_20261019.pt",
+    "v2_it250": "policy:runs/rl_v2_snapshots/it00250.pt",
+    "v2_it500": "policy:runs/rl_v2_snapshots/it00500.pt",
+    "v2_it750": "policy:runs/rl_v2_snapshots/it00750.pt",
+    "v2_it1000": "policy:runs/rl_v2_snapshots/it01000.pt",
+    "mortal_self": "mortal:../../models/baselines/mortal_community/mortal_582500.pth"
+  },
+  "opponents": {
+    "mortal_582500": {"spec": "mortal:../../models/baselines/mortal_community/mortal_582500.pth", "enabled": true,
+                      "_note": "从未进过任何训练对手池"},
+    "mortal_s42": {"spec": "mortal:../../models/baselines/mortal_s42/s42-inference.pth", "enabled": true,
+                   "_note": "rl_v1、rl_v2 的训练对手"},
+    "mortal_local": {"spec": "mortal:../../software/Model/checkpoint/model_bestpoint_danny.pth", "enabled": true,
+                     "_note": "rl_v1、rl_v2 的训练对手"},
+    "pi0": {"spec": "policy:../../models/policy/pi0_bc_20261016.pt", "enabled": true, "_note": "人类打法的代理"},
+    "rl_v1": {"spec": "policy:../../models/policy/rl_v1_20261019.pt", "enabled": true, "_note": "旧版本：检查非传递"}
+  },
+  "formats": [
+    {"name": "mixed", "kind": "mixed", "pool": ["mortal_582500", "mortal_s42", "mortal_local", "pi0"], "share": 0.4, "primary": true},
+    {"name": "1v3_582500", "kind": "1v3", "opponent": "mortal_582500", "share": 0.2},
+    {"name": "1v3_s42", "kind": "1v3", "opponent": "mortal_s42", "share": 0.1},
+    {"name": "1v3_pi0", "kind": "1v3", "opponent": "pi0", "share": 0.15},
+    {"name": "1v3_rl_v1", "kind": "1v3", "opponent": "rl_v1", "share": 0.15}
+  ],
+  "seeds": {"start": 3000000, "block": 16},
+  "budget": {"hours": 20.0},
+  "luck": {
+    "enabled": true,
+    "value_model": "../../models/value/vg_v2_20261015.pt",
+    "grp": "../../models/grp/grp_v1_20261013.pt",
+    "full_max_shanten": 0, "k_other": 4, "k_deal": 8, "draw_seats": "all", "batch": 2048,
+    "diag_value_models": {"vh": "../../models/value/vh_v2_20261016.pt"}
+  },
+  "sprt": {"enabled": false},
+  "resources": {"gpus": "auto", "play_threads": 2, "encode_threads": 6, "rayon_threads": 10, "queue_gb": 4.0,
+                "max_rss_gb": 25.0, "keep_logs": false, "amp": true}
+}

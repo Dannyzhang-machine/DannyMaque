@@ -1,0 +1,22 @@
+{
+  "_note": "推演 Q 的数据采集（mjselfplay.qdata，4080）。S42 不进对手池：它是 rl_v4 与本次对局评估的留出对手。",
+  "models": {
+    "policy": "../../models/policy/rl_v1_20261019.pt",
+    "grp": "../../models/grp/grp_v1_20261013.pt",
+    "vg": "../../models/value/vg_v2_20261015.pt",
+    "vh": "../../models/value/vh_v2_20261016.pt"
+  },
+  "league": {
+    "opponents": [
+      {"name": "mortal_local", "kind": "mortal", "path": "../../software/Model/checkpoint/model_bestpoint_danny.pth", "weight": 0.35, "epsilon": 0.05, "temperature": 0.05},
+      {"name": "mortal_582500", "kind": "mortal", "path": "../../models/baselines/mortal_community/mortal_582500.pth", "weight": 0.35, "epsilon": 0.05, "temperature": 0.05}
+    ],
+    "snapshot_weight": 0.0,
+    "self_weight": 0.30,
+    "self_epsilon": 0.05,
+    "max_cached": 3
+  },
+  "collect": {"seeds_per_round": 64, "opponents_per_round": 2, "play_threads": 2, "play_devices": "cuda:0,cuda:1",
+              "learner_temperature": 1.0, "learner_epsilon": 0.05, "control_frac": 0.1, "test_k": 16},
+  "branch": {"k": 2, "budget_jobs": 48000, "max_seconds": 240, "threads_per_device": 2, "jobs_per_call": 2048}
+}

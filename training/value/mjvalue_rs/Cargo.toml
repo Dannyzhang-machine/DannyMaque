@@ -1,0 +1,31 @@
+[package]
+name = "mjvalue_rs"
+version = "0.1.0"
+edition = "2024"
+# 链接 Mortal 的 libriichi（AGPL-3.0-or-later），本扩展随之采用相同许可
+license = "AGPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "mjvalue_rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# 仓库内的 libriichi（Mortal 上游提交 0cff2b52 + DannyMaque 补丁：分座位摸牌流、混合桌对局入口，见 training/libriichi/PATCHES.md）
+libriichi = { path = "../../libriichi", default-features = false }  # 不用 mimalloc（libriichi 补丁 4）
+pyo3 = { version = "0.25", features = ["extension-module", "anyhow"] }
+numpy = "0.25"
+ndarray = "0.16"
+serde_json = "1"
+anyhow = "1"
+zstd = "0.13"
+memmap2 = "0.9"
+rand = "0.9"
+rand_chacha = "0.9"
+crossbeam-channel = "0.5"
+half = "2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

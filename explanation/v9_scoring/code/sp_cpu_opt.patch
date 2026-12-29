@@ -1,0 +1,157 @@
+diff --git a/training/libriichi/src/algo/shanten.rs b/training/libriichi/src/algo/shanten.rs
+index e67971f..97c78af 100644
+--- a/training/libriichi/src/algo/shanten.rs
++++ b/training/libriichi/src/algo/shanten.rs
+@@ -169,6 +169,29 @@ pub(crate) fn neighbors(hand: &[u8; 34], m: u8, discard: bool) -> [i8; 34] {
+     let terminal_pairs = (0..34).filter(|&i| terminal(i) && hand[i] >= 2).count() as i8;
+     let terminal_kinds = (0..34).filter(|&i| terminal(i) && hand[i] > 0).count() as i8;
+     let m = usize::from(m);
++    // The neighbor rows are scattered over a 19 MB table, so nearly every
++    // lookup below misses the cache. Issue all of them first so the misses
++    // overlap instead of being paid one after another (values are unchanged).
++    #[cfg(target_arch = "x86_64")]
++    {
++        for g in 0..4 {
++            let (tab, end) = if g == 3 { (&JIHAI_TABLE, 34) } else { (&SUHAI_TABLE, g * 9 + 9) };
++            let mut w = 1usize;
++            for i in (g * 9..end).rev() {
++                let key = if discard {
++                    if hand[i] == 0 { w *= 5; continue; }
++                    keys[g] - w
++                } else {
++                    keys[g] + w
++                };
++                w *= 5;
++                if let Some(row) = tab.0.get(key * 10) {
++                    // SAFETY: prefetch is only a hint; the pointer is in bounds.
++                    unsafe { core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>((row as *const u8).cast()) };
++                }
++            }
++        }
++    }
+     for g in 0..4 {
+         let mut others = (0..4).filter(|&j| j != g);
+         let mut combined = groups[others.next().unwrap()];
+diff --git a/training/libriichi/src/algo/sp/calc.rs b/training/libriichi/src/algo/sp/calc.rs
+index ca998cd..ba4d842 100644
+--- a/training/libriichi/src/algo/sp/calc.rs
++++ b/training/libriichi/src/algo/sp/calc.rs
+@@ -500,59 +500,70 @@ impl<const MAX_TSUMO: usize> SPCalculatorState<'_, MAX_TSUMO> {
+             self.state.undo_deal(tile);
+ 
+             let tsumo_probs = &self.tsumo_prob_table[count as usize - 1];
+-            for i in 0..MAX_TSUMO {
+-                let m = not_tsumo_probs[i];
+-                if m == 0. {
+-                    // We are breaking here because `not_tsumo_probs[i..]` must
+-                    // all be zero, since `not_tsumo_probs` is monotonically
+-                    // decreasing.
+-                    //
+-                    // This divide-by-zero check is missing in the original
+-                    // version, which is very problematic.
+-                    break;
+-                }
+-
+-                for j in i..MAX_TSUMO {
+-                    let n = not_tsumo_probs[j];
+-                    if n == 0. {
+-                        // `not_tsumo_probs[j..]` must all be zero, no need to
+-                        // proceed.
+-                        break;
+-                    }
+-                    // 現在の巡目が i の場合に j 巡目に有効牌を引く確率
+-                    let prob = tsumo_probs[j] * n / m;
+-
+-                    match &scores_or_values {
+-                        ScoresOrValues::Scores(scores) => {
+-                            let assume_riichi = self.sup.is_menzen && self.sup.prefer_riichi;
+-                            // 聴牌の場合は次で和了
+-                            // i 巡目で聴牌の場合はダブル立直成立
+-                            let win_double_riichi =
+-                                assume_riichi && self.sup.calc_double_riichi && i == 0;
+-                            // i 巡目で聴牌し、次の巡目で和了の場合は一発成立
+-                            let win_ippatsu = assume_riichi && j == i;
+-                            // 最後の巡目で和了の場合は海底撈月成立
+-                            let win_haitei = self.sup.calc_haitei && j == MAX_TSUMO - 1;
+-                            let han_plus = win_double_riichi as usize
+-                                + win_ippatsu as usize
+-                                + win_haitei as usize;
+-
++            // Same terms, same per-element order as the original double loop
++            //   for i { if nt[i] == 0 break; for j in i.. { if nt[j] == 0 break; prob = ts[j] * nt[j] / nt[i]; ... } }
++            // (`not_tsumo_probs` is zero exactly on a suffix, so both breaks are the bound `z`). Every
++            // accumulator element i still receives its terms in increasing j, so the sums are bitwise
++            // identical; with j outermost the inner loop over i is independent per element and vectorizes.
++            let z = not_tsumo_probs.iter().position(|&v| v == 0.).unwrap_or(MAX_TSUMO);
++            match &scores_or_values {
++                ScoresOrValues::Scores(scores) => {
++                    let assume_riichi = self.sup.is_menzen && self.sup.prefer_riichi;
++                    // 聴牌の場合は次で和了。i 巡目で聴牌の場合はダブル立直成立（i == 0）、
++                    // i 巡目で聴牌し、次の巡目で和了の場合は一発成立（j == i）、最後の巡目で和了の場合は海底撈月成立。
++                    let double_riichi = usize::from(assume_riichi && self.sup.calc_double_riichi);
++                    let ippatsu = usize::from(assume_riichi);
++                    for j in 0..z {
++                        let tj = tsumo_probs[j] * not_tsumo_probs[j];
++                        let haitei = usize::from(self.sup.calc_haitei && j == MAX_TSUMO - 1);
++                        let s = scores[haitei];
++                        for i in 1..j {
++                            let prob = tj / not_tsumo_probs[i];
+                             win_probs[i] += prob;
+-                            exp_values[i] += prob * scores[han_plus];
++                            exp_values[i] += prob * s;
++                        }
++                        if j > 0 {
++                            let prob = tj / not_tsumo_probs[0];
++                            win_probs[0] += prob;
++                            exp_values[0] += prob * scores[haitei + double_riichi];
+                         }
+-                        ScoresOrValues::Values(next_values) => {
++                        let prob = tj / not_tsumo_probs[j];
++                        win_probs[j] += prob;
++                        exp_values[j] += prob * scores[haitei + ippatsu + if j == 0 { double_riichi } else { 0 }];
++                    }
++                }
++                ScoresOrValues::Values(next_values) => {
++                    for j in 0..z {
++                        let tj = tsumo_probs[j] * not_tsumo_probs[j];
++                        if j < MAX_TSUMO - 1 {
++                            let (nt, nw, ne) = (next_values.tenpai_probs[j + 1], next_values.win_probs[j + 1],
++                                                next_values.exp_values[j + 1]);
+                             if shanten == 1 {
+                                 // 1向聴の場合は次で聴牌
+-                                tenpai_probs[i] += prob;
+-                            }
+-                            if j < MAX_TSUMO - 1 {
+-                                if shanten > 1 {
+-                                    // 2向聴以上で max_tsumo_ - 1 巡目以下の場合
+-                                    tenpai_probs[i] += prob * next_values.tenpai_probs[j + 1];
++                                for i in 0..=j {
++                                    let prob = tj / not_tsumo_probs[i];
++                                    tenpai_probs[i] += prob;
++                                    win_probs[i] += prob * nw;
++                                    exp_values[i] += prob * ne;
+                                 }
+-                                // 聴牌以上で max_tsumo_ - 1 巡目以下の場合
+-                                win_probs[i] += prob * next_values.win_probs[j + 1];
+-                                exp_values[i] += prob * next_values.exp_values[j + 1];
++                            } else if shanten > 1 {
++                                // 2向聴以上で max_tsumo_ - 1 巡目以下の場合
++                                for i in 0..=j {
++                                    let prob = tj / not_tsumo_probs[i];
++                                    tenpai_probs[i] += prob * nt;
++                                    win_probs[i] += prob * nw;
++                                    exp_values[i] += prob * ne;
++                                }
++                            } else {
++                                for i in 0..=j {
++                                    let prob = tj / not_tsumo_probs[i];
++                                    win_probs[i] += prob * nw;
++                                    exp_values[i] += prob * ne;
++                                }
++                            }
++                        } else if shanten == 1 {
++                            for i in 0..=j {
++                                tenpai_probs[i] += tj / not_tsumo_probs[i];
+                             }
+                         }
+                     }

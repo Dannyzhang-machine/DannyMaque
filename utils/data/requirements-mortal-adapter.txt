@@ -1,0 +1,4 @@
+# Optional: use with a locally built ABI-compatible libriichi extension
+# (prepared via `python scripts/setup_engine.py` and `train/scripts/build_libriichi.sh`).
+-r requirements.txt
+numpy>=1.26,<3
